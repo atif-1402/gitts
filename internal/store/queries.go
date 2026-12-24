@@ -222,6 +222,72 @@ type Baseline struct {
 // Initialised reports whether the quiet baseline exists.
 func (b Baseline) Initialised() bool { return !b.InitialisedAt.IsZero() }
 
+// GetItem returns one item by its stable key.
+func (s *Store) GetItem(ctx context.Context, key string) (model.Item, error) {
+	var (
+		it           model.Item
+		unread       int
+		source, kind string
+		threadID     sql.NullString
+		number       sql.NullInt64
+		reason       sql.NullString
+		state        sql.NullString
+		actor        sql.NullString
+		webURL       sql.NullString
+		apiURL       sql.NullString
+	)
+	err := s.db.QueryRowContext(ctx, `SELECT
+		key, source, thread_id, kind, repo, number, title, reason, state, actor,
+		web_url, api_url, updated_at, unread
+		FROM items WHERE key = ?`, key).Scan(
+		&it.Key, &source, &threadID, &kind, &it.Repo, &number, &it.Title, &reason, &state, &actor,
+		&webURL, &apiURL, &it.UpdatedAt, &unread,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.Item{}, fmt.Errorf("get item %s: %w", key, errNotFound)
+		}
+		return model.Item{}, fmt.Errorf("get item %s: %w", key, err)
+	}
+	it.Source = model.Source(source)
+	it.ThreadID = threadID.String
+	it.Kind = model.Kind(kind)
+	it.Number = int(number.Int64)
+	it.Reason = reason.String
+	it.State = state.String
+	it.Actor = actor.String
+	it.WebURL = webURL.String
+	it.APIURL = apiURL.String
+	it.Unread = unread != 0
+	return it, nil
+}
+
+// GetSnapshot returns the saved state snapshot for a key, or ("", false) when
+// none exists. Snapshots are JSON-encoded transition state (see transitions).
+func (s *Store) GetSnapshot(ctx context.Context, key string) (string, bool, error) {
+	var state string
+	err := s.db.QueryRowContext(ctx, `SELECT state FROM state_snapshots WHERE key = ?`, key).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("get snapshot %s: %w", key, err)
+	}
+	return state, true, nil
+}
+
+// SetSnapshot stores a JSON-encoded transition snapshot.
+func (s *Store) SetSnapshot(ctx context.Context, key, state string) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO state_snapshots (key, state, updated_at) VALUES (?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at
+`, key, state, time.Now().UTC())
+	if err != nil {
+		return fmt.Errorf("set snapshot %s: %w", key, err)
+	}
+	return nil
+}
+
 // GetBaseline reads a source's baseline; a missing row is a zero baseline,
 // not an error.
 func (s *Store) GetBaseline(ctx context.Context, source model.Source) (Baseline, error) {
@@ -283,6 +349,19 @@ func (s *Store) MarkRead(ctx context.Context, key string, unread bool) error {
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return fmt.Errorf("mark read %s: %w", key, errNotFound)
+	}
+	return nil
+}
+
+// MarkDone flips an item's local done flag. Done is local state only (GitHub
+// has no such concept), used by the notification "Done" action and `gitts done`.
+func (s *Store) MarkDone(ctx context.Context, key string, done bool) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE items SET done = ? WHERE key = ?`, boolToInt(done), key)
+	if err != nil {
+		return fmt.Errorf("mark done %s: %w", key, err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("mark done %s: %w", key, errNotFound)
 	}
 	return nil
 }

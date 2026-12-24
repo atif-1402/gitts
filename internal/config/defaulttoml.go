@@ -16,17 +16,20 @@ slow_interval = 300          # my PRs / issues / discussions / review requests, 
 
 [notify]
 enabled = true
+backend = "auto"             # auto | dbus | notify-send
 max_individual = 4           # more new items than this in one poll -> one summary card
 timeout_ms = 15000           # expiry for normal notifications
 open_marks_read = true       # clicking "Open" also marks the thread read
 replace_existing = true      # update a visible notification instead of stacking a new one
-priority_reasons = ["review_requested", "mention", "team_mention", "assign"]
+priority_reasons = ["review_requested", "mention", "team_mention", "assign", "ci_failed", "changes_requested"]
 quiet_hours = ""             # e.g. "23:00-07:00" (empty disables)
+extra_hints = {}             # optional server-specific D-Bus hints, e.g. { key = "value" }
 
 [sound]
 enabled = true
 volume = 25                  # 0-100; the default chime is synthesised, keep it low
 file = ""                    # optional path to a .wav/.ogg/.mp3 override
+command = ""                  # player override; empty means pw-play, paplay, aplay
 respect_dnd = true
 
 [icons]
@@ -36,8 +39,8 @@ tui = "nerd"                 # nerd | unicode | ascii
 padding = 2                  # spaces after every glyph (Nerd glyphs paint over their neighbour)
 
 [open]
-command = ""                 # default: omarchy-launch-browser, else xdg-open
-terminal_command = ""        # used by the "Open gitts" action on summary cards
+command = ""                 # default: xdg-open (then gio open, then sensible-browser)
+terminal_command = ""        # "Open gitts" summary action; else $TERMINAL / xdg-terminal-exec / common terminals; else web inbox
 
 [filters]
 mute_repos = []              # globs, e.g. "someorg/noisy-*"

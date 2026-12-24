@@ -46,20 +46,23 @@ type PollConfig struct {
 
 // NotifyConfig controls desktop notifications.
 type NotifyConfig struct {
-	Enabled         bool     `toml:"enabled"`
-	MaxIndividual   int      `toml:"max_individual"` // more new items than this per poll -> one summary card
-	TimeoutMS       int      `toml:"timeout_ms"`     // expiry for normal notifications
-	OpenMarksRead   bool     `toml:"open_marks_read"`
-	ReplaceExisting bool     `toml:"replace_existing"` // update a visible card instead of stacking
-	PriorityReasons []string `toml:"priority_reasons"`
-	QuietHours      string   `toml:"quiet_hours"` // "HH:MM-HH:MM", empty disables
+	Enabled         bool              `toml:"enabled"`
+	Backend         string            `toml:"backend"`        // auto | dbus | notify-send
+	MaxIndividual   int               `toml:"max_individual"` // more new items than this per poll -> one summary card
+	TimeoutMS       int               `toml:"timeout_ms"`     // expiry for normal notifications
+	OpenMarksRead   bool              `toml:"open_marks_read"`
+	ReplaceExisting bool              `toml:"replace_existing"` // update a visible card instead of stacking
+	PriorityReasons []string          `toml:"priority_reasons"`
+	QuietHours      string            `toml:"quiet_hours"` // "HH:MM-HH:MM", empty disables
+	ExtraHints      map[string]string `toml:"extra_hints"` // optional server-specific D-Bus hints
 }
 
 // SoundConfig controls the chime.
 type SoundConfig struct {
 	Enabled    bool   `toml:"enabled"`
-	Volume     int    `toml:"volume"` // 0-100; the synthesised default chime is deliberately quiet
-	File       string `toml:"file"`   // optional .wav/.ogg/.mp3 override
+	Volume     int    `toml:"volume"`  // 0-100; the synthesised default chime is deliberately quiet
+	File       string `toml:"file"`    // optional .wav/.ogg/.mp3 override
+	Command    string `toml:"command"` // player override; empty means pw-play, paplay, aplay
 	RespectDND bool   `toml:"respect_dnd"`
 }
 
@@ -73,7 +76,7 @@ type IconsConfig struct {
 
 // OpenConfig controls what "open" means.
 type OpenConfig struct {
-	Command         string `toml:"command"`          // default: omarchy-launch-browser, else xdg-open
+	Command         string `toml:"command"`          // default: xdg-open (then gio open, sensible-browser)
 	TerminalCommand string `toml:"terminal_command"` // "Open gitts" action on summary cards
 }
 
@@ -119,13 +122,15 @@ func Defaults() *Config {
 		Poll:   PollConfig{MinInterval: 60, SlowInterval: 300},
 		Notify: NotifyConfig{
 			Enabled:         true,
+			Backend:         "auto",
 			MaxIndividual:   4,
 			TimeoutMS:       15000,
 			OpenMarksRead:   true,
 			ReplaceExisting: true,
-			PriorityReasons: []string{"review_requested", "mention", "team_mention", "assign"},
+			PriorityReasons: []string{"review_requested", "mention", "team_mention", "assign", "ci_failed", "changes_requested"},
+			ExtraHints:      map[string]string{},
 		},
-		Sound: SoundConfig{Enabled: true, Volume: 25, RespectDND: true},
+		Sound: SoundConfig{Enabled: true, Volume: 25, Command: "", RespectDND: true},
 		Icons: IconsConfig{Mode: "image", TUI: "nerd", Padding: icons.DefaultPadding},
 		Filters: FiltersConfig{
 			// Non-nil: the commented default file writes `mute_repos = []`,
@@ -174,6 +179,12 @@ func (c *Config) Problems() []string {
 	}
 	if c.Notify.TimeoutMS <= 0 {
 		add("notify.timeout_ms: must be > 0, got %d", c.Notify.TimeoutMS)
+	}
+	if c.Notify.Backend == "" {
+		c.Notify.Backend = "auto"
+	}
+	if !oneOf(c.Notify.Backend, "auto", "dbus", "notify-send") {
+		add("notify.backend: must be auto, dbus or notify-send, got %q", c.Notify.Backend)
 	}
 	if _, _, err := ParseQuietHours(c.Notify.QuietHours); err != nil {
 		add("notify.quiet_hours: %v", err)

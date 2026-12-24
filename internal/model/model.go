@@ -62,8 +62,8 @@ func AllSources() []Source {
 	return []Source{SourceInbox, SourceMyPR, SourceMyIssue, SourceMyDiscussion, SourceReviewRequest}
 }
 
-// NerdGlyph returns the Octicons codepoint (as a rune) used for a kind in the
-// Nerd Font glyph modes (notification hint "omarchy-glyph" and the TUI).
+// NerdGlyph returns the Octicons codepoint (as a rune) used for a kind in
+// Nerd Font glyph modes (TUI/CLI rows).
 // Codepoints are escapes so the source stays readable in any editor; they are
 // exactly the set the brief specifies, and anything else falls back to the
 // bell rather than inventing codepoints.
@@ -97,6 +97,31 @@ func NerdGlyphItem(item Item) rune {
 // icons package can ask for it directly when it needs the state-aware form.
 func NerdGlyphMerged() rune {
 	return '\uf419' // nf-oct-git_merge
+}
+
+// KindLabel is the human word for a kind, used in notification bodies
+// ("<kind> · <reason>: <title>", section 6) and later in the TUI.
+func KindLabel(k Kind) string {
+	switch k {
+	case KindPullRequest:
+		return "PR"
+	case KindIssue:
+		return "issue"
+	case KindDiscussion:
+		return "discussion"
+	case KindRelease:
+		return "release"
+	case KindCommit:
+		return "commit"
+	case KindCheckSuite:
+		return "CI"
+	case KindInvitation:
+		return "invitation"
+	case KindSecurityAlert:
+		return "security alert"
+	default:
+		return "notification"
+	}
 }
 
 // Item is the normalised shape every source produces (section 5).

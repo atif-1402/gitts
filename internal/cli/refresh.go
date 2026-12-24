@@ -7,26 +7,37 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/atif-1402/gitts/internal/config"
 	"github.com/atif-1402/gitts/internal/ghapi"
+	"github.com/atif-1402/gitts/internal/ipc"
 	"github.com/atif-1402/gitts/internal/model"
 	"github.com/atif-1402/gitts/internal/poller"
 	"github.com/atif-1402/gitts/internal/store"
 )
 
-// newRefreshCmd builds `gitts refresh`: fetch now and report what changed.
-// With a daemon running it will eventually ask the daemon (M2); for now it
-// does the fetch itself, which is also what the daemon's first poll does.
+// newRefreshCmd builds `gitts refresh`: ask a running daemon to poll now, or
+// fetch once ourselves when there is no daemon (section 8).
 func newRefreshCmd(app *App) *cobra.Command {
 	var timeout time.Duration
 	cmd := &cobra.Command{
 		Use:   "refresh",
-		Short: "Fetch notifications from GitHub once, then show what changed",
-		Args:  cobra.NoArgs,
+		Short: "Fetch notifications from GitHub now",
+		Long: `Ask the running gitts daemon to poll right now. If no daemon is
+running, gitts does a one-shot fetch itself and stores the result.`,
+		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			// A missing or broken config must not stop a refresh: the
-			// defaults are always valid (section 6).
-			cfg := app.loadConfig()
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
 
+			// A running daemon owns the poll loop and the D-Bus connection.
+			// Poking it means one poll, one set of notifications, one source
+			// of truth.
+			if resp, ok := pokeDaemon(ctx); ok {
+				return reportDaemonRefresh(app, resp)
+			}
+
+			// No daemon: do the fetch ourselves.
+			cfg := app.loadConfig()
 			client, err := ghapi.New(ghapi.Options{
 				Host: cfg.GitHub.Host,
 				Log:  app.Log,
@@ -41,15 +52,22 @@ func newRefreshCmd(app *App) *cobra.Command {
 			}
 			defer func() { _ = s.Close() }()
 
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			defer cancel()
-
 			p := poller.New(client, s, app.Log)
 			res, err := p.Poll(ctx)
 			if err != nil {
 				return &exitError{code: ExitError, msg: err.Error()}
 			}
-
+			// Also poll watched sources (M3) best effort.
+			if gql, err := ghapi.NewGraphQLClient(ghapi.Options{Host: cfg.GitHub.Host, Log: app.Log}); err == nil {
+				for _, sp := range []*poller.SourcePoller{
+					poller.NewSourcePoller(model.SourceReviewRequest, poller.SourceFunc(gql.ReviewRequests), s, app.Log),
+					poller.NewSourcePoller(model.SourceMyPR, poller.SourceFunc(gql.MyPRs), s, app.Log),
+					poller.NewSourcePoller(model.SourceMyIssue, poller.SourceFunc(gql.MyIssues), s, app.Log),
+					poller.NewSourcePoller(model.SourceMyDiscussion, poller.SourceFunc(gql.MyDiscussions), s, app.Log),
+				} {
+					_, _ = sp.Poll(ctx)
+				}
+			}
 			return reportRefresh(app, s, res)
 		},
 	}
@@ -108,4 +126,47 @@ func describe(it model.Item) string {
 		return fmt.Sprintf("%s#%d %s", it.Repo, it.Number, it.Title)
 	}
 	return fmt.Sprintf("%s %s", it.Repo, it.Title)
+}
+
+// pokeDaemon asks a running daemon to refresh. ok is false when there is no
+// daemon to ask; the caller falls back to a direct fetch.
+func pokeDaemon(ctx context.Context) (*ipc.Response, bool) {
+	path := config.SocketPath()
+	if !ipc.Available(path) {
+		return nil, false
+	}
+	resp, err := ipc.Call(ctx, path, ipc.Request{Op: ipc.OpRefresh})
+	if err != nil {
+		return nil, false
+	}
+	return resp, true
+}
+
+func reportDaemonRefresh(app *App, resp *ipc.Response) error {
+	if !resp.OK {
+		return &exitError{code: ExitError, msg: resp.Error}
+	}
+	if app.JSON {
+		return printJSON(app.Out, resp.Data)
+	}
+	data := resp.Data
+	if data == nil {
+		data = map[string]any{}
+	}
+	// The daemon reports the same numbers the one-shot path does.
+	switch {
+	case boolVal(data["not_modified"]):
+		_, _ = fmt.Fprintln(app.Out, "no changes")
+	case boolVal(data["first_fetch"]):
+		_, _ = fmt.Fprintf(app.Out, "fetched %v notifications (first fetch: showing them, not notifying)\n", data["fetched"])
+	default:
+		_, _ = fmt.Fprintf(app.Out, "fetched %v, %v new\n", data["fetched"], data["new"])
+	}
+	_, _ = fmt.Fprintf(app.Out, "stored %v (%v unread) (via daemon)\n", data["total"], data["unread"])
+	return nil
+}
+
+func boolVal(v any) bool {
+	b, _ := v.(bool)
+	return b
 }

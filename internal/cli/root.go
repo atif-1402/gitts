@@ -140,6 +140,8 @@ dashboard (run "gitts" with no arguments on a terminal).`,
 		newListCmd(app),
 		newCountCmd(app),
 		newRefreshCmd(app),
+		newDaemonCmd(app),
+		newTestCmd(app),
 	)
 	return root
 }
