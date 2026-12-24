@@ -124,6 +124,9 @@ type Filter struct {
 func (f Filter) where() (string, []any) {
 	var conds []string
 	var args []any
+	// Hide snoozed items until snoozed_until passes.
+	conds = append(conds, "(snoozed_until IS NULL OR snoozed_until <= ?)")
+	args = append(args, time.Now().UTC())
 	if f.UnreadOnly {
 		conds = append(conds, "unread = 1")
 	}
@@ -357,6 +360,15 @@ func (s *Store) SetBaseline(ctx context.Context, b Baseline) error {
 		string(b.Source), initialised, b.ETag, b.LastModified, int64(b.PollInterval/time.Second),
 	); err != nil {
 		return fmt.Errorf("write baseline for %s: %w", b.Source, err)
+	}
+	return nil
+}
+
+// Snooze hides an item until the given time.
+func (s *Store) Snooze(ctx context.Context, key string, until time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE items SET snoozed_until = ? WHERE key = ?`, until.UTC(), key)
+	if err != nil {
+		return fmt.Errorf("snooze %s: %w", key, err)
 	}
 	return nil
 }

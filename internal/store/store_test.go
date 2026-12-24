@@ -103,8 +103,10 @@ func TestUpsertPreservesLocalState(t *testing.T) {
 	if err := s.UpsertItems(ctx, []model.Item{item("k1", "111", "o/r", "v1", true)}); err != nil {
 		t.Fatalf("UpsertItems: %v", err)
 	}
+	// Use a past snooze time so the row remains visible; preservation is
+	// asserted below (and hidden-when-future is covered by snooze behavior).
 	if _, err := s.db.ExecContext(ctx, `UPDATE items SET done = 1, snoozed_until = ? WHERE key = 'k1'`,
-		time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)); err != nil {
+		time.Date(2025, 12, 25, 9, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatalf("set local state: %v", err)
 	}
 
@@ -133,7 +135,7 @@ func TestUpsertPreservesLocalState(t *testing.T) {
 	if done != 1 {
 		t.Errorf("done = %d, want 1 (local state must survive a re-fetch)", done)
 	}
-	if snoozed == nil || !snoozed.Equal(time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)) {
+	if snoozed == nil || !snoozed.Equal(time.Date(2025, 12, 25, 9, 0, 0, 0, time.UTC)) {
 		t.Errorf("snoozed_until = %v, want it preserved", snoozed)
 	}
 }

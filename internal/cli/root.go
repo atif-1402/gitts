@@ -143,6 +143,7 @@ dashboard (run "gitts" with no arguments on a terminal).`,
 		newDaemonCmd(app),
 		newTestCmd(app),
 	)
+	app.addActionCmds(root)
 	return root
 }
 
