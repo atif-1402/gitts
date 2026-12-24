@@ -137,6 +137,9 @@ dashboard (run "gitts" with no arguments on a terminal).`,
 	root.AddCommand(
 		newVersionCmd(app),
 		newConfigCmd(app),
+		newListCmd(app),
+		newCountCmd(app),
+		newRefreshCmd(app),
 	)
 	return root
 }

@@ -1,0 +1,304 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/atif-1402/gitts/internal/model"
+)
+
+// upsertItem inserts an item, or refreshes the mutable fields of an existing
+// one. Local state (done, snoozed, first_seen_at) is deliberately not in the
+// UPDATE list: a re-fetched thread must never undo what the user did locally.
+const upsertItem = `
+INSERT INTO items (
+	key, source, thread_id, kind, repo, number, title, reason, state, actor,
+	web_url, api_url, updated_at, unread, done, snoozed_until, first_seen_at
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(key) DO UPDATE SET
+	title       = excluded.title,
+	state       = excluded.state,
+	reason      = excluded.reason,
+	web_url     = excluded.web_url,
+	updated_at  = excluded.updated_at,
+	unread      = excluded.unread
+`
+
+// previousThreadRow finds the row a thread had before this key arrived, so
+// its local state can be carried over.
+const previousThreadRow = `
+SELECT done, snoozed_until FROM items
+WHERE thread_id = ? AND source = ? AND key <> ?
+ORDER BY updated_at DESC LIMIT 1`
+
+// deleteSuperseded keeps one row per thread: the key changes with every new
+// activity, and we only ever want the latest state in `list`.
+const deleteSuperseded = `DELETE FROM items WHERE thread_id = ? AND source = ? AND key <> ?`
+
+// UpsertItems stores a fully fetched page. It is all-or-nothing: the poller
+// only calls it after a completely successful fetch (section 5).
+func (s *Store) UpsertItems(ctx context.Context, items []model.Item) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin upsert: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() // no-op once committed
+
+	stmt, err := tx.PrepareContext(ctx, upsertItem)
+	if err != nil {
+		return fmt.Errorf("prepare upsert: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	seen := time.Now()
+	for _, it := range items {
+		var done int
+		var snoozed sql.NullTime
+		if it.ThreadID != "" {
+			err := tx.QueryRowContext(ctx, previousThreadRow, it.ThreadID, string(it.Source), it.Key).
+				Scan(&done, &snoozed)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("read previous row for thread %s: %w", it.ThreadID, err)
+			}
+		}
+		if _, err := stmt.ExecContext(ctx,
+			it.Key, string(it.Source), it.ThreadID, string(it.Kind), it.Repo, it.Number,
+			it.Title, it.Reason, it.State, it.Actor, it.WebURL, it.APIURL, it.UpdatedAt,
+			boolToInt(it.Unread), done, nullTime(snoozed), seen,
+		); err != nil {
+			return fmt.Errorf("upsert item %s: %w", it.Key, err)
+		}
+		if it.ThreadID != "" {
+			if _, err := tx.ExecContext(ctx, deleteSuperseded, it.ThreadID, string(it.Source), it.Key); err != nil {
+				return fmt.Errorf("drop superseded row for thread %s: %w", it.ThreadID, err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit upsert: %w", err)
+	}
+	return nil
+}
+
+// KeySet returns every stored key for a source, which is how the poller
+// decides what is genuinely new.
+func (s *Store) KeySet(ctx context.Context, source model.Source) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key FROM items WHERE source = ?`, string(source))
+	if err != nil {
+		return nil, fmt.Errorf("read keys for %s: %w", source, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	keys := make(map[string]bool)
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, fmt.Errorf("scan key: %w", err)
+		}
+		keys[key] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate keys: %w", err)
+	}
+	return keys, nil
+}
+
+// Filter narrows a query; the zero value means "everything".
+type Filter struct {
+	UnreadOnly bool
+	Source     model.Source
+	Kinds      []model.Kind
+	Repo       string
+	Reasons    []string
+	Limit      int
+}
+
+// where renders the filter as SQL plus its arguments.
+func (f Filter) where() (string, []any) {
+	var conds []string
+	var args []any
+	if f.UnreadOnly {
+		conds = append(conds, "unread = 1")
+	}
+	if f.Source != "" {
+		conds = append(conds, "source = ?")
+		args = append(args, string(f.Source))
+	}
+	if len(f.Kinds) > 0 {
+		conds = append(conds, "kind IN ("+placeholders(len(f.Kinds))+")")
+		for _, k := range f.Kinds {
+			args = append(args, string(k))
+		}
+	}
+	if f.Repo != "" {
+		conds = append(conds, "repo = ?")
+		args = append(args, f.Repo)
+	}
+	if len(f.Reasons) > 0 {
+		conds = append(conds, "reason IN ("+placeholders(len(f.Reasons))+")")
+		for _, r := range f.Reasons {
+			args = append(args, r)
+		}
+	}
+	if len(conds) == 0 {
+		return "", args
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+// placeholders renders n comma-separated "?" marks.
+func placeholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+// ListItems returns matching items, newest first.
+func (s *Store) ListItems(ctx context.Context, f Filter) ([]model.Item, error) {
+	where, args := f.where()
+	query := `SELECT key, source, thread_id, kind, repo, number, title, reason, state,
+	                 actor, web_url, api_url, updated_at, unread
+	          FROM items` + where + ` ORDER BY updated_at DESC`
+	if f.Limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, f.Limit)
+	}
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list items: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var items []model.Item
+	for rows.Next() {
+		var it model.Item
+		var source, kind string
+		var unread int
+		if err := rows.Scan(&it.Key, &source, &it.ThreadID, &kind, &it.Repo, &it.Number,
+			&it.Title, &it.Reason, &it.State, &it.Actor, &it.WebURL, &it.APIURL,
+			&it.UpdatedAt, &unread); err != nil {
+			return nil, fmt.Errorf("scan item: %w", err)
+		}
+		it.Source = model.Source(source)
+		it.Kind = model.Kind(kind)
+		it.Unread = unread != 0
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate items: %w", err)
+	}
+	return items, nil
+}
+
+// Count returns how many items match, without loading them. Filter.Limit is
+// deliberately ignored: a count answers "how many are there", and `list`
+// applies the limit.
+func (s *Store) Count(ctx context.Context, f Filter) (int, error) {
+	where, args := f.where()
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items`+where, args...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count items: %w", err)
+	}
+	return n, nil
+}
+
+// Baseline is a source's conditional-request state plus whether its quiet
+// baseline has been established (section 5: a failed fetch must never mark
+// the baseline as initialised).
+type Baseline struct {
+	Source        model.Source
+	InitialisedAt time.Time // zero = never fetched successfully
+	ETag          string
+	LastModified  string
+	PollInterval  time.Duration // GitHub's X-Poll-Interval
+}
+
+// Initialised reports whether the quiet baseline exists.
+func (b Baseline) Initialised() bool { return !b.InitialisedAt.IsZero() }
+
+// GetBaseline reads a source's baseline; a missing row is a zero baseline,
+// not an error.
+func (s *Store) GetBaseline(ctx context.Context, source model.Source) (Baseline, error) {
+	var initialised sql.NullTime
+	var etag, lastModified string
+	var pollInterval int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT initialised_at, etag, last_modified, poll_interval FROM baselines WHERE source = ?`,
+		string(source),
+	).Scan(&initialised, &etag, &lastModified, &pollInterval)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Baseline{Source: source}, nil
+	}
+	if err != nil {
+		return Baseline{}, fmt.Errorf("read baseline for %s: %w", source, err)
+	}
+	b := Baseline{
+		Source:       source,
+		ETag:         etag,
+		LastModified: lastModified,
+		PollInterval: time.Duration(pollInterval) * time.Second,
+	}
+	if initialised.Valid {
+		b.InitialisedAt = initialised.Time
+	}
+	return b, nil
+}
+
+// SetBaseline writes a source's baseline.
+func (s *Store) SetBaseline(ctx context.Context, b Baseline) error {
+	if b.PollInterval < time.Second {
+		b.PollInterval = 60 * time.Second // GitHub's own default
+	}
+	var initialised any
+	if !b.InitialisedAt.IsZero() {
+		initialised = b.InitialisedAt
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO baselines(source, initialised_at, etag, last_modified, poll_interval)
+		VALUES(?,?,?,?,?)
+		ON CONFLICT(source) DO UPDATE SET
+			initialised_at = excluded.initialised_at,
+			etag           = excluded.etag,
+			last_modified  = excluded.last_modified,
+			poll_interval  = excluded.poll_interval`,
+		string(b.Source), initialised, b.ETag, b.LastModified, int64(b.PollInterval/time.Second),
+	); err != nil {
+		return fmt.Errorf("write baseline for %s: %w", b.Source, err)
+	}
+	return nil
+}
+
+// MarkRead flips an item's unread flag (used by `gitts read` and by the
+// notification "Mark read" action).
+func (s *Store) MarkRead(ctx context.Context, key string, unread bool) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE items SET unread = ? WHERE key = ?`, boolToInt(unread), key)
+	if err != nil {
+		return fmt.Errorf("mark read %s: %w", key, err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("mark read %s: %w", key, errNotFound)
+	}
+	return nil
+}
+
+// boolToInt renders a bool for SQLite's integer columns.
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// nullTime passes a sql.NullTime through as a nullable value.
+func nullTime(t sql.NullTime) any {
+	if !t.Valid {
+		return nil
+	}
+	return t.Time
+}
