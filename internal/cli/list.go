@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/atif-1402/gitts/internal/config"
+	"github.com/atif-1402/gitts/internal/icons"
 	"github.com/atif-1402/gitts/internal/model"
 	"github.com/atif-1402/gitts/internal/store"
 )
@@ -53,7 +54,7 @@ offline. Run "gitts refresh" first if you want the very latest.`,
 				}
 				return printJSON(app.Out, items)
 			}
-			return writePlain(app.Out, items, plain || app.NoColor)
+			return writePlain(app.Out, items, app.iconStyle(plain))
 		},
 	}
 
@@ -181,23 +182,22 @@ func parseSource(s string) (model.Source, error) {
 	return "", &usageError{fmt.Errorf("unknown source %q (want inbox, prs, issues, discussions or reviews)", s)}
 }
 
-// writePlain renders items as one line each: glyph, repo, number, reason and
-// title, newest first as stored.
-func writePlain(w io.Writer, items []model.Item, plain bool) error {
+// writePlain renders items as one line each: the glyph lead cell (which is
+// one fixed-width cell, padding included), repo, number, reason and title,
+// newest first as stored. The lead comes from icons, so a row never builds a
+// glyph of its own.
+func writePlain(w io.Writer, items []model.Item, style icons.Style) error {
 	if len(items) == 0 {
 		_, err := fmt.Fprintln(w, "no notifications")
 		return err
 	}
 	for _, it := range items {
-		glyph := ""
-		if !plain {
-			glyph = string(model.NerdGlyphItem(it)) + " "
-		}
+		lead := style.GlyphItem(it)
 		target := it.Repo
 		if it.Number > 0 {
 			target = fmt.Sprintf("%s#%d", it.Repo, it.Number)
 		}
-		line := fmt.Sprintf("%s%-40s %-16s %s", glyph, truncate(target, 40), it.Reason, it.Title)
+		line := fmt.Sprintf("%s%-40s %-16s %s", lead, truncate(target, 40), it.Reason, it.Title)
 		if _, err := fmt.Fprintln(w, strings.TrimRight(line, " ")); err != nil {
 			return err
 		}

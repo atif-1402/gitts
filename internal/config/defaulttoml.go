@@ -33,6 +33,7 @@ respect_dnd = true
 mode = "image"               # image | nerd | none
 file = ""                    # optional icon override (stored content-hashed)
 tui = "nerd"                 # nerd | unicode | ascii
+padding = 2                  # spaces after every glyph (Nerd glyphs paint over their neighbour)
 
 [open]
 command = ""                 # default: omarchy-launch-browser, else xdg-open

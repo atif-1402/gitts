@@ -93,6 +93,12 @@ func NerdGlyphItem(item Item) rune {
 	return NerdGlyph(item.Kind)
 }
 
+// NerdGlyphMerged is the merged-pull-request glyph, kept separate so the
+// icons package can ask for it directly when it needs the state-aware form.
+func NerdGlyphMerged() rune {
+	return '\uf419' // nf-oct-git_merge
+}
+
 // Item is the normalised shape every source produces (section 5).
 type Item struct {
 	Key       string    `json:"key"`       // stable dedupe key

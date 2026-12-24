@@ -2,10 +2,12 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -203,6 +205,64 @@ func TestListPlainHasNoGlyphs(t *testing.T) {
 	if !strings.Contains(out.String(), "o/r#42") {
 		t.Errorf("output = %q, want the repo#number column", out.String())
 	}
+}
+
+// TestListGlyphIsPadded is the spacing rule at the rendering boundary: every
+// private-use glyph that reaches the terminal must be followed by the
+// configured padding (two by default), and --plain must emit none at all.
+func TestListGlyphIsPadded(t *testing.T) {
+	seedStore(t, seedTwo)
+
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		padding int
+		wantPUA bool
+	}{
+		{"default", []string{"list", "--all"}, 2, true},
+		{"padding 4", []string{"list", "--all", "--config", paddingConfig(t, 4)}, 4, true},
+		{"plain", []string{"list", "--all", "--plain"}, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errW strings.Builder
+			if code := ExecuteTo(tc.args, &out, &errW); code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %s", code, errW.String())
+			}
+			foundPUA := false
+			for _, line := range strings.Split(strings.TrimRight(out.String(), "\n"), "\n") {
+				runes := []rune(line)
+				for i, r := range runes {
+					if r < 0xE000 || r > 0xF8FF {
+						continue
+					}
+					foundPUA = true
+					following := 0
+					for j := i + 1; j < len(runes) && runes[j] == ' '; j++ {
+						following++
+					}
+					if following < tc.padding {
+						t.Errorf("line %q: glyph has %d spaces after it, want %d",
+							line, following, tc.padding)
+					}
+				}
+			}
+			if foundPUA != tc.wantPUA {
+				t.Errorf("private-use glyphs present = %v, want %v (output %q)",
+					foundPUA, tc.wantPUA, out.String())
+			}
+		})
+	}
+}
+
+// paddingConfig writes a config with a custom icons.padding.
+func paddingConfig(t *testing.T, padding int) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "icons.toml")
+	body := fmt.Sprintf("[icons]\ntui = \"nerd\"\npadding = %d\n", padding)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
 }
 
 func TestCountPrintsOneNumber(t *testing.T) {

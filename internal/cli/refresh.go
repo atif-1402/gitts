@@ -7,7 +7,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/atif-1402/gitts/internal/config"
 	"github.com/atif-1402/gitts/internal/ghapi"
 	"github.com/atif-1402/gitts/internal/model"
 	"github.com/atif-1402/gitts/internal/poller"
@@ -24,13 +23,9 @@ func newRefreshCmd(app *App) *cobra.Command {
 		Short: "Fetch notifications from GitHub once, then show what changed",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			cfg, err := config.Load(app.configPath())
-			if err != nil {
-				// A missing or broken config must not stop a refresh: the
-				// defaults are always valid (section 6).
-				app.Log.Warn("config not usable, using defaults", "err", err)
-				cfg = config.Defaults()
-			}
+			// A missing or broken config must not stop a refresh: the
+			// defaults are always valid (section 6).
+			cfg := app.loadConfig()
 
 			client, err := ghapi.New(ghapi.Options{
 				Host: cfg.GitHub.Host,
@@ -91,6 +86,7 @@ func reportRefresh(app *App, s *store.Store, res *poller.Result) error {
 	}
 
 	w := app.Out
+	style := app.iconStyle(false)
 	switch {
 	case res.NotModified:
 		_, _ = fmt.Fprintln(w, "no changes")
@@ -99,7 +95,7 @@ func reportRefresh(app *App, s *store.Store, res *poller.Result) error {
 	default:
 		_, _ = fmt.Fprintf(w, "fetched %d, %d new\n", res.Fetched, len(res.New))
 		for _, it := range res.New {
-			_, _ = fmt.Fprintf(w, "  %s %s\n", string(model.NerdGlyphItem(it)), describe(it))
+			_, _ = fmt.Fprintf(w, "  %s%s\n", style.GlyphItem(it), describe(it))
 		}
 	}
 	_, err = fmt.Fprintf(w, "stored %d (%d unread)\n", total, unread)

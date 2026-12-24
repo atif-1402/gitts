@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/atif-1402/gitts/internal/icons"
 )
 
 // Config is the whole configuration tree. Zero value is not usable; start from
@@ -63,9 +65,10 @@ type SoundConfig struct {
 
 // IconsConfig controls notification and TUI glyphs.
 type IconsConfig struct {
-	Mode string `toml:"mode"` // image | nerd | none
-	File string `toml:"file"` // optional icon override
-	TUI  string `toml:"tui"`  // nerd | unicode | ascii
+	Mode    string `toml:"mode"`    // image | nerd | none
+	File    string `toml:"file"`    // optional icon override
+	TUI     string `toml:"tui"`     // nerd | unicode | ascii
+	Padding int    `toml:"padding"` // spaces printed after every glyph; 0 means the default
 }
 
 // OpenConfig controls what "open" means.
@@ -123,7 +126,7 @@ func Defaults() *Config {
 			PriorityReasons: []string{"review_requested", "mention", "team_mention", "assign"},
 		},
 		Sound: SoundConfig{Enabled: true, Volume: 25, RespectDND: true},
-		Icons: IconsConfig{Mode: "image", TUI: "nerd"},
+		Icons: IconsConfig{Mode: "image", TUI: "nerd", Padding: icons.DefaultPadding},
 		Filters: FiltersConfig{
 			// Non-nil: the commented default file writes `mute_repos = []`,
 			// which decodes to an empty slice, and TestDefaultTOMLMatchesDefaults
@@ -134,6 +137,13 @@ func Defaults() *Config {
 		},
 		TUI: TUIConfig{Preview: "right", DefaultTab: "inbox"},
 	}
+}
+
+// IconStyle turns the icon settings into the glyph style every renderer uses.
+// plain (--plain) suppresses glyphs entirely; the padding falls back to the
+// default inside icons.New when it is unset.
+func (c *Config) IconStyle(plain bool) icons.Style {
+	return icons.New(c.Icons.TUI, c.Icons.Padding, plain)
 }
 
 // Problems returns every validation failure as a human-readable line, or nil
@@ -178,6 +188,12 @@ func (c *Config) Problems() []string {
 	}
 	if !oneOf(c.Icons.TUI, "nerd", "unicode", "ascii") {
 		add("icons.tui: must be nerd, unicode or ascii, got %q", c.Icons.TUI)
+	}
+	if c.Icons.Padding < 0 {
+		// 0 means "unset, use the default": a glyph with no padding draws
+		// over the next column, which is the bug this setting exists for.
+		add("icons.padding: must be >= 0 (0 means the default of %d), got %d",
+			icons.DefaultPadding, c.Icons.Padding)
 	}
 
 	if !oneOf(c.TUI.Preview, "right", "bottom", "off") {
