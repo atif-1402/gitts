@@ -142,6 +142,7 @@ dashboard (run "gitts" with no arguments on a terminal).`,
 		newRefreshCmd(app),
 		newDaemonCmd(app),
 		newTestCmd(app),
+		app.newDoctorCmd(),
 	)
 	return root
 }
