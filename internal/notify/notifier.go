@@ -151,6 +151,62 @@ func (n *Notifier) Notify(ctx context.Context, cfg config.Config, items []model.
 	return res, err
 }
 
+// NotifySnoozeOver sends a single "Snooze over" card for an expired snooze.
+// It respects notify.enabled and degrades gracefully when no backend exists.
+func (n *Notifier) NotifySnoozeOver(ctx context.Context, cfg config.Config, it model.Item) error {
+	if !cfg.Notify.Enabled || n.client == nil {
+		return nil
+	}
+	iconPath, iconErr := n.iconPath(cfg)
+	if iconErr != nil {
+		n.logf().Warn("icon file unavailable, falling back to mail-unread", "err", iconErr)
+		iconPath = "mail-unread"
+	}
+	summary := it.Repo
+	if summary == "" {
+		summary = "gitts"
+	}
+	body := "Snooze over: " + it.Title
+	var actions []string
+	if n.client.Has("actions") {
+		if it.ThreadID != "" {
+			actions = []string{ActionDefault, "Open", ActionRead, "Mark read", ActionDone, "Done"}
+		} else {
+			actions = []string{ActionDefault, "Open"}
+		}
+	}
+	hints := map[string]dbus.Variant{
+		"desktop-entry": dbus.MakeVariant("gitts"),
+		"category":      dbus.MakeVariant("im.received"),
+		"urgency":       dbus.MakeVariant(byte(1)),
+	}
+	if it.Key != "" {
+		hints["x-gitts-key"] = dbus.MakeVariant(it.Key)
+	}
+	icon := ""
+	useImage := cfg.Icons.Mode == "image" || cfg.Icons.Mode == ""
+	if useImage && iconPath != "" && strings.HasPrefix(iconPath, "/") {
+		icon = iconPath
+		hints["image-path"] = dbus.MakeVariant(iconPath)
+	}
+	for k, v := range cfg.Notify.ExtraHints {
+		if k == "" {
+			continue
+		}
+		hints[k] = dbus.MakeVariant(v)
+	}
+	_, err := n.client.Show(ctx, Card{
+		Key:       it.Key,
+		Summary:   summary,
+		Body:      body,
+		Icon:      icon,
+		Actions:   actions,
+		Hints:     hints,
+		TimeoutMS: int32(cfg.Notify.TimeoutMS),
+	})
+	return err
+}
+
 func (n *Notifier) now() time.Time {
 	if n.Now != nil {
 		return n.Now()

@@ -21,9 +21,10 @@ import (
 )
 
 type fakeNotifier struct {
-	mu    sync.Mutex
-	calls [][]model.Item
-	err   error
+	mu          sync.Mutex
+	calls       [][]model.Item
+	snoozeOvers []model.Item
+	err         error
 }
 
 func (f *fakeNotifier) Notify(_ context.Context, _ config.Config, items []model.Item) (notify.Result, error) {
@@ -38,12 +39,130 @@ func (f *fakeNotifier) Notify(_ context.Context, _ config.Config, items []model.
 	return notify.Result{Sent: len(items)}, nil
 }
 
+func (f *fakeNotifier) NotifySnoozeOver(_ context.Context, _ config.Config, it model.Item) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snoozeOvers = append(f.snoozeOvers, it)
+	return f.err
+}
+
+func (f *fakeNotifier) SnoozeOvers() []model.Item {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]model.Item, len(f.snoozeOvers))
+	copy(out, f.snoozeOvers)
+	return out
+}
+
 func (f *fakeNotifier) Calls() [][]model.Item {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([][]model.Item, len(f.calls))
 	copy(out, f.calls)
 	return out
+}
+
+func TestSweepSnoozesNotifiesOnceAfterExpiry(t *testing.T) {
+	// Fake clock: no sleeps, deterministic expiry.
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	st, err := store.Open(filepath.Join(t.TempDir(), "gitts.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := context.Background()
+	it := model.Item{
+		Key: "k1", Source: model.SourceInbox, ThreadID: "t1", Kind: model.KindIssue,
+		Repo: "o/r", Number: 1, Title: "Bug", Reason: "mention", State: "open",
+		WebURL: "https://github.com/o/r/issues/1", UpdatedAt: now, Unread: true,
+	}
+	if err := st.UpsertItems(ctx, []model.Item{it}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := st.Snooze(ctx, "k1", now.Add(10*time.Minute)); err != nil {
+		t.Fatalf("snooze: %v", err)
+	}
+
+	fn := &fakeNotifier{}
+	cfg := config.Defaults()
+	d := &Daemon{
+		store:    st,
+		notifier: fn,
+		cfg:      cfg,
+		log:      slog.Default(),
+		nowFn:    func() time.Time { return now },
+	}
+
+	// Before expiry: no notification, timer would be armed to the future.
+	d.sweepSnoozes(ctx)
+	if got := fn.SnoozeOvers(); len(got) != 0 {
+		t.Fatalf("early snooze overs = %d, want 0", len(got))
+	}
+	dur, ok := d.nextSnoozeDuration(ctx)
+	if !ok || dur != 10*time.Minute {
+		t.Fatalf("next snooze = (%v, %v), want (10m, true)", dur, ok)
+	}
+
+	// Advance past expiry: one "Snooze over" notification, then snooze cleared.
+	now = now.Add(11 * time.Minute)
+	d.sweepSnoozes(ctx)
+	got := fn.SnoozeOvers()
+	if len(got) != 1 {
+		t.Fatalf("snooze overs = %d, want 1", len(got))
+	}
+	if got[0].Key != "k1" || got[0].Title != "Bug" {
+		t.Fatalf("snooze over item = %+v", got[0])
+	}
+
+	// Re-arm after clear: nothing left to schedule.
+	if _, ok := d.nextSnoozeDuration(ctx); ok {
+		t.Fatalf("expected no next snooze after clear")
+	}
+
+	// No duplicate notification on subsequent sweeps.
+	d.sweepSnoozes(ctx)
+	if got2 := fn.SnoozeOvers(); len(got2) != 1 {
+		t.Fatalf("duplicate snooze overs = %d, want 1", len(got2))
+	}
+}
+
+func TestSweepSnoozesRestartRearmsFromStore(t *testing.T) {
+	// Simulate: snooze was set, daemon stopped, time passed, new daemon starts.
+	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	st, err := store.Open(filepath.Join(t.TempDir(), "gitts.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := context.Background()
+	it := model.Item{
+		Key: "k2", Source: model.SourceInbox, ThreadID: "t2", Kind: model.KindIssue,
+		Repo: "o/r", Number: 2, Title: "Restart bug", Reason: "mention", State: "open",
+		WebURL: "https://github.com/o/r/issues/2", UpdatedAt: start, Unread: true,
+	}
+	if err := st.UpsertItems(ctx, []model.Item{it}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := st.Snooze(ctx, "k2", start.Add(10*time.Minute)); err != nil {
+		t.Fatalf("snooze: %v", err)
+	}
+
+	// "Restart": new daemon instance, clock is now after expiry.
+	fn := &fakeNotifier{}
+	d := &Daemon{
+		store:    st,
+		notifier: fn,
+		cfg:      config.Defaults(),
+		log:      slog.Default(),
+		nowFn:    func() time.Time { return start.Add(15 * time.Minute) },
+	}
+	d.sweepSnoozes(ctx) // startup sweep
+	got := fn.SnoozeOvers()
+	if len(got) != 1 || got[0].Key != "k2" {
+		t.Fatalf("restart snooze overs = %+v, want k2 once", got)
+	}
 }
 
 func notificationJSON(id, repo string, number int, title, reason string) string {
