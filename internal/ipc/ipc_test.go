@@ -101,33 +101,9 @@ func TestSubscribeBroadcast(t *testing.T) {
 	}
 }
 
-func TestStaleSocketCleanupAndRefuseLiveSocket(t *testing.T) {
+func TestRefuseLiveSocket(t *testing.T) {
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "gitts.sock")
-
-	// Stale socket: create a unix socket file path with no listener.
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	// Close listener but leave stale file behind? On unix, closing removes
-	// the socket file on some systems; force a stale one.
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	// Ensure a stale socket node exists.
-	if _, err := os.Stat(addr); os.IsNotExist(err) {
-		// Create a dangling socket file by binding and removing via rename trick;
-		// easiest: just create a regular stale socket-like situation by making
-		// a socket path that nothing listens on.
-		ln2, err2 := net.Listen("unix", sock)
-		if err2 != nil {
-			t.Fatalf("listen2: %v", err2)
-		}
-		// steal the fd then close without cleanup by leaking? not portable.
-		_ = ln2.Close()
-		// If the OS cleaned it up, create a fake stale socket file is not possible;
-		// instead test the "live socket" case which is the critical one.
-	}
 
 	// Live socket: a real server is listening.
 	live := NewServer(sock, func(context.Context, Request) (map[string]any, error) { return map[string]any{"pong": true}, nil })
@@ -135,17 +111,25 @@ func TestStaleSocketCleanupAndRefuseLiveSocket(t *testing.T) {
 		t.Fatalf("live listen: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = live.Serve(ctx) }()
-	t.Cleanup(func() { _ = live.Close() })
+	done := make(chan struct{})
+	go func() {
+		_ = live.Serve(ctx)
+		close(done)
+	}()
 
 	// A second server must refuse to steal the live socket.
 	other := NewServer(sock, func(context.Context, Request) (map[string]any, error) { return nil, nil })
-	err = other.Listen()
+	err := other.Listen()
 	if err == nil {
 		_ = other.Close()
+		cancel()
+		<-done
 		t.Fatal("expected error when socket is already live")
 	}
+
+	cancel()
+	_ = live.Close()
+	<-done
 }
 
 func TestStaleSocketIsRemoved(t *testing.T) {
