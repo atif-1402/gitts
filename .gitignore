@@ -1,11 +1,17 @@
 # Build output
 /bin/
 /dist/
+/gitts
+
+# Local data / test artifacts
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.test
+coverage.out
+coverage.*
 
 # Editor and OS noise
 *.swp
 .DS_Store
-
-# Test artifacts
-*.test
-coverage.out

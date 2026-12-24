@@ -28,7 +28,7 @@ jobs:
         run: CGO_ENABLED=0 go build -trimpath -o /tmp/gitts ./cmd/gitts
 
       - name: test
-        run: go test -race ./...
+        run: go test -race -count=1 ./...
 
       - name: lint
         uses: golangci/golangci-lint-action@v8
