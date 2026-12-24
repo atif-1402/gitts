@@ -105,31 +105,22 @@ func TestRefuseLiveSocket(t *testing.T) {
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "gitts.sock")
 
-	// Live socket: a real server is listening.
+	// Live socket: a real server is listening on the path. Accept() does
+	// not need to run; the kernel's listen queue is enough for Dial to
+	// succeed, which is what removeStale() probes.
 	live := NewServer(sock, func(context.Context, Request) (map[string]any, error) { return map[string]any{"pong": true}, nil })
 	if err := live.Listen(); err != nil {
 		t.Fatalf("live listen: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		_ = live.Serve(ctx)
-		close(done)
-	}()
+	t.Cleanup(func() { _ = live.Close() })
 
 	// A second server must refuse to steal the live socket.
 	other := NewServer(sock, func(context.Context, Request) (map[string]any, error) { return nil, nil })
 	err := other.Listen()
 	if err == nil {
 		_ = other.Close()
-		cancel()
-		<-done
 		t.Fatal("expected error when socket is already live")
 	}
-
-	cancel()
-	_ = live.Close()
-	<-done
 }
 
 func TestStaleSocketIsRemoved(t *testing.T) {
