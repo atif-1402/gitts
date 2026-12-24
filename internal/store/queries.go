@@ -17,8 +17,8 @@ import (
 const upsertItem = `
 INSERT INTO items (
 	key, source, thread_id, kind, repo, number, title, reason, state, actor,
-	web_url, api_url, updated_at, unread, done, snoozed_until, first_seen_at
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	web_url, api_url, updated_at, unread, attention, done, snoozed_until, first_seen_at
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(key) DO UPDATE SET
 	title       = excluded.title,
 	state       = excluded.state,
@@ -71,7 +71,7 @@ func (s *Store) UpsertItems(ctx context.Context, items []model.Item) error {
 		if _, err := stmt.ExecContext(ctx,
 			it.Key, string(it.Source), it.ThreadID, string(it.Kind), it.Repo, it.Number,
 			it.Title, it.Reason, it.State, it.Actor, it.WebURL, it.APIURL, it.UpdatedAt,
-			boolToInt(it.Unread), done, nullTime(snoozed), seen,
+			boolToInt(it.Unread), boolToInt(it.Attention), done, nullTime(snoozed), seen,
 		); err != nil {
 			return fmt.Errorf("upsert item %s: %w", it.Key, err)
 		}
@@ -162,7 +162,7 @@ func placeholders(n int) string {
 func (s *Store) ListItems(ctx context.Context, f Filter) ([]model.Item, error) {
 	where, args := f.where()
 	query := `SELECT key, source, thread_id, kind, repo, number, title, reason, state,
-	                 actor, web_url, api_url, updated_at, unread
+	                 actor, web_url, api_url, updated_at, unread, attention
 	          FROM items` + where + ` ORDER BY updated_at DESC`
 	if f.Limit > 0 {
 		query += " LIMIT ?"
@@ -179,15 +179,16 @@ func (s *Store) ListItems(ctx context.Context, f Filter) ([]model.Item, error) {
 	for rows.Next() {
 		var it model.Item
 		var source, kind string
-		var unread int
+		var unread, attention int
 		if err := rows.Scan(&it.Key, &source, &it.ThreadID, &kind, &it.Repo, &it.Number,
 			&it.Title, &it.Reason, &it.State, &it.Actor, &it.WebURL, &it.APIURL,
-			&it.UpdatedAt, &unread); err != nil {
+			&it.UpdatedAt, &unread, &attention); err != nil {
 			return nil, fmt.Errorf("scan item: %w", err)
 		}
 		it.Source = model.Source(source)
 		it.Kind = model.Kind(kind)
 		it.Unread = unread != 0
+		it.Attention = attention != 0
 		items = append(items, it)
 	}
 	if err := rows.Err(); err != nil {
@@ -227,6 +228,7 @@ func (s *Store) GetItem(ctx context.Context, key string) (model.Item, error) {
 	var (
 		it           model.Item
 		unread       int
+		attention    int
 		source, kind string
 		threadID     sql.NullString
 		number       sql.NullInt64
@@ -238,10 +240,10 @@ func (s *Store) GetItem(ctx context.Context, key string) (model.Item, error) {
 	)
 	err := s.db.QueryRowContext(ctx, `SELECT
 		key, source, thread_id, kind, repo, number, title, reason, state, actor,
-		web_url, api_url, updated_at, unread
+		web_url, api_url, updated_at, unread, attention
 		FROM items WHERE key = ?`, key).Scan(
 		&it.Key, &source, &threadID, &kind, &it.Repo, &number, &it.Title, &reason, &state, &actor,
-		&webURL, &apiURL, &it.UpdatedAt, &unread,
+		&webURL, &apiURL, &it.UpdatedAt, &unread, &attention,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -259,6 +261,7 @@ func (s *Store) GetItem(ctx context.Context, key string) (model.Item, error) {
 	it.WebURL = webURL.String
 	it.APIURL = apiURL.String
 	it.Unread = unread != 0
+	it.Attention = attention != 0
 	return it, nil
 }
 
@@ -274,6 +277,24 @@ func (s *Store) GetSnapshot(ctx context.Context, key string) (string, bool, erro
 		return "", false, fmt.Errorf("get snapshot %s: %w", key, err)
 	}
 	return state, true, nil
+}
+
+// ListSnapshotKeys returns all snapshot keys with the given prefix.
+func (s *Store) ListSnapshotKeys(ctx context.Context, prefix string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key FROM state_snapshots WHERE key LIKE ?`, prefix+"%")
+	if err != nil {
+		return nil, fmt.Errorf("list snapshot keys: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var keys []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, fmt.Errorf("scan snapshot key: %w", err)
+		}
+		keys = append(keys, k)
+	}
+	return keys, rows.Err()
 }
 
 // SetSnapshot stores a JSON-encoded transition snapshot.
@@ -336,6 +357,15 @@ func (s *Store) SetBaseline(ctx context.Context, b Baseline) error {
 		string(b.Source), initialised, b.ETag, b.LastModified, int64(b.PollInterval/time.Second),
 	); err != nil {
 		return fmt.Errorf("write baseline for %s: %w", b.Source, err)
+	}
+	return nil
+}
+
+// SetAttention marks or clears the attention flag for a key.
+func (s *Store) SetAttention(ctx context.Context, key string, on bool) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE items SET attention = ? WHERE key = ?`, boolToInt(on), key)
+	if err != nil {
+		return fmt.Errorf("set attention %s: %w", key, err)
 	}
 	return nil
 }

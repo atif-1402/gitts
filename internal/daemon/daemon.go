@@ -119,10 +119,10 @@ func (d *Daemon) run(ctx context.Context) error {
 		d.log.Warn("graphql unavailable; watched sources disabled", "err", gqlErr)
 	} else {
 		sourcePollers = []*poller.SourcePoller{
-			poller.NewSourcePoller(model.SourceReviewRequest, poller.SourceFunc(gql.ReviewRequests), st, d.log),
-			poller.NewSourcePoller(model.SourceMyPR, poller.SourceFunc(gql.MyPRs), st, d.log),
-			poller.NewSourcePoller(model.SourceMyIssue, poller.SourceFunc(gql.MyIssues), st, d.log),
-			poller.NewSourcePoller(model.SourceMyDiscussion, poller.SourceFunc(gql.MyDiscussions), st, d.log),
+			poller.NewSourcePoller(model.SourceReviewRequest, poller.SourceFunc(gql.ReviewRequests), st, d.log).WithRefetch(gql.FetchPR),
+			poller.NewSourcePoller(model.SourceMyPR, poller.SourceFunc(gql.MyPRs), st, d.log).WithRefetch(gql.FetchPR),
+			poller.NewSourcePoller(model.SourceMyIssue, poller.SourceFunc(gql.MyIssues), st, d.log).WithRefetch(gql.FetchIssue),
+			poller.NewSourcePoller(model.SourceMyDiscussion, poller.SourceFunc(gql.MyDiscussions), st, d.log).WithRefetch(gql.FetchDiscussion),
 		}
 		d.sourcePollers = sourcePollers
 	}
@@ -338,6 +338,9 @@ func (d *Daemon) pollSources(ctx context.Context, pollers []*poller.SourcePoller
 			continue
 		}
 		if len(res.New) > 0 && !res.FirstFetch {
+			for _, it := range res.New {
+				_ = d.store.SetAttention(ctx, it.Key, true)
+			}
 			if _, err := d.notifier.Notify(ctx, *cfg, res.New); err != nil {
 				d.log.Warn("notify failed", "err", err)
 			}
@@ -444,6 +447,8 @@ func (d *Daemon) handleEvent(ctx context.Context, ev notify.Event) {
 	case notify.ActionDefault, notify.ActionOpen:
 		if err := ah.OpenItem(ctx, item); err != nil {
 			d.log.Warn("open failed", "key", key, "err", err)
+		} else {
+			_ = d.store.SetAttention(ctx, item.Key, false)
 		}
 	case notify.ActionRead:
 		if err := ah.MarkRead(ctx, item); err != nil {
