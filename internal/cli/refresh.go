@@ -60,10 +60,10 @@ running, gitts does a one-shot fetch itself and stores the result.`,
 			// Also poll watched sources (M3) best effort.
 			if gql, err := ghapi.NewGraphQLClient(ghapi.Options{Host: cfg.GitHub.Host, Log: app.Log}); err == nil {
 				for _, sp := range []*poller.SourcePoller{
-					poller.NewSourcePoller(model.SourceReviewRequest, poller.SourceFunc(gql.ReviewRequests), s, app.Log),
-					poller.NewSourcePoller(model.SourceMyPR, poller.SourceFunc(gql.MyPRs), s, app.Log),
-					poller.NewSourcePoller(model.SourceMyIssue, poller.SourceFunc(gql.MyIssues), s, app.Log),
-					poller.NewSourcePoller(model.SourceMyDiscussion, poller.SourceFunc(gql.MyDiscussions), s, app.Log),
+					poller.NewSourcePoller(model.SourceReviewRequest, poller.SourceFunc(gql.ReviewRequests), s, app.Log).WithRefetch(gql.FetchPR),
+					poller.NewSourcePoller(model.SourceMyPR, poller.SourceFunc(gql.MyPRs), s, app.Log).WithRefetch(gql.FetchPR),
+					poller.NewSourcePoller(model.SourceMyIssue, poller.SourceFunc(gql.MyIssues), s, app.Log).WithRefetch(gql.FetchIssue),
+					poller.NewSourcePoller(model.SourceMyDiscussion, poller.SourceFunc(gql.MyDiscussions), s, app.Log).WithRefetch(gql.FetchDiscussion),
 				} {
 					_, _ = sp.Poll(ctx)
 				}

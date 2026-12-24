@@ -3,6 +3,7 @@ package ghapi
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/cli/go-gh/v2/pkg/api"
@@ -56,6 +57,128 @@ func NewGraphQLClient(opts Options) (*GQLClient, error) {
 
 func (c *GQLClient) do(ctx context.Context, query string, vars map[string]any, out any) error {
 	return c.raw.DoWithContext(ctx, query, vars, out)
+}
+
+// FetchPR fetches a single PR by repo ("owner/name") and number.
+func (c *GQLClient) FetchPR(ctx context.Context, repo string, number int) (WatchedItem, bool, error) {
+	owner, name, ok := splitRepo(repo)
+	if !ok {
+		return WatchedItem{}, false, fmt.Errorf("bad repo %q", repo)
+	}
+	q := `query($owner:String!, $name:String!, $number:Int!) { repository(owner:$owner, name:$name) { pullRequest(number:$number) {
+		number title url updatedAt state isDraft reviewDecision
+		comments { totalCount }
+		latestReviews(last: 5) { nodes { state author { login } } }
+		commits(last:1) { nodes { commit { statusCheckRollup { state } } } }
+		repository { nameWithOwner }
+	} } }`
+	var out struct {
+		Repository struct {
+			PullRequest *prNode `json:"pullRequest"`
+		} `json:"repository"`
+	}
+	if err := c.raw.DoWithContext(ctx, q, map[string]any{"owner": owner, "name": name, "number": number}, &out); err != nil {
+		return WatchedItem{}, false, fmt.Errorf("fetch pr %s#%d: %w", repo, number, err)
+	}
+	if out.Repository.PullRequest == nil {
+		return WatchedItem{}, false, nil
+	}
+	return out.Repository.PullRequest.watched(model.SourceMyPR, "authored"), true, nil
+}
+
+// FetchIssue fetches a single issue by repo and number.
+func (c *GQLClient) FetchIssue(ctx context.Context, repo string, number int) (WatchedItem, bool, error) {
+	owner, name, ok := splitRepo(repo)
+	if !ok {
+		return WatchedItem{}, false, fmt.Errorf("bad repo %q", repo)
+	}
+	q := `query($owner:String!, $name:String!, $number:Int!) { repository(owner:$owner, name:$name) { issue(number:$number) {
+		number title url updatedAt state
+		comments { totalCount }
+		repository { nameWithOwner }
+	} } }`
+	var out struct {
+		Repository struct {
+			Issue *struct {
+				Number    int       `json:"number"`
+				Title     string    `json:"title"`
+				URL       string    `json:"url"`
+				UpdatedAt time.Time `json:"updatedAt"`
+				State     string    `json:"state"`
+				Comments  struct {
+					TotalCount int `json:"totalCount"`
+				} `json:"comments"`
+				Repository struct {
+					NameWithOwner string `json:"nameWithOwner"`
+				} `json:"repository"`
+			} `json:"issue"`
+		} `json:"repository"`
+	}
+	if err := c.raw.DoWithContext(ctx, q, map[string]any{"owner": owner, "name": name, "number": number}, &out); err != nil {
+		return WatchedItem{}, false, fmt.Errorf("fetch issue %s#%d: %w", repo, number, err)
+	}
+	n := out.Repository.Issue
+	if n == nil {
+		return WatchedItem{}, false, nil
+	}
+	state := "open"
+	if n.State == "CLOSED" {
+		state = "closed"
+	}
+	return WatchedItem{Item: model.Item{Key: fmt.Sprintf("%s:%s#%d", model.SourceMyIssue, n.Repository.NameWithOwner, n.Number), Source: model.SourceMyIssue, Kind: model.KindIssue, Repo: n.Repository.NameWithOwner, Number: n.Number, Title: sanitize.Line(n.Title), Reason: "authored", State: state, WebURL: n.URL, UpdatedAt: n.UpdatedAt, Unread: false}, State: state, CommentCount: n.Comments.TotalCount}, true, nil
+}
+
+// FetchDiscussion fetches a single discussion by repo and number.
+func (c *GQLClient) FetchDiscussion(ctx context.Context, repo string, number int) (WatchedItem, bool, error) {
+	owner, name, ok := splitRepo(repo)
+	if !ok {
+		return WatchedItem{}, false, fmt.Errorf("bad repo %q", repo)
+	}
+	q := `query($owner:String!, $name:String!, $number:Int!) { repository(owner:$owner, name:$name) { discussion(number:$number) {
+		number title url updatedAt
+		comments { totalCount }
+		answer { id }
+		repository { nameWithOwner }
+	} } }`
+	var out struct {
+		Repository struct {
+			Discussion *struct {
+				Number    int       `json:"number"`
+				Title     string    `json:"title"`
+				URL       string    `json:"url"`
+				UpdatedAt time.Time `json:"updatedAt"`
+				Comments  struct {
+					TotalCount int `json:"totalCount"`
+				} `json:"comments"`
+				Answer *struct {
+					ID string `json:"id"`
+				} `json:"answer"`
+				Repository struct {
+					NameWithOwner string `json:"nameWithOwner"`
+				} `json:"repository"`
+			} `json:"discussion"`
+		} `json:"repository"`
+	}
+	if err := c.raw.DoWithContext(ctx, q, map[string]any{"owner": owner, "name": name, "number": number}, &out); err != nil {
+		return WatchedItem{}, false, fmt.Errorf("fetch discussion %s#%d: %w", repo, number, err)
+	}
+	n := out.Repository.Discussion
+	if n == nil {
+		return WatchedItem{}, false, nil
+	}
+	answer := ""
+	if n.Answer != nil {
+		answer = n.Answer.ID
+	}
+	return WatchedItem{Item: model.Item{Key: fmt.Sprintf("%s:%s#%d", model.SourceMyDiscussion, n.Repository.NameWithOwner, n.Number), Source: model.SourceMyDiscussion, Kind: model.KindDiscussion, Repo: n.Repository.NameWithOwner, Number: n.Number, Title: sanitize.Line(n.Title), Reason: "authored", State: "open", WebURL: n.URL, UpdatedAt: n.UpdatedAt, Unread: false}, State: "open", CommentCount: n.Comments.TotalCount, AnswerID: answer}, true, nil
+}
+
+func splitRepo(repo string) (owner, name string, ok bool) {
+	parts := strings.SplitN(repo, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
 }
 
 type prNode struct {
@@ -123,7 +246,7 @@ func (n prNode) watched(source model.Source, reason string) WatchedItem {
 		Actor:     actor,
 		WebURL:    n.URL,
 		UpdatedAt: n.UpdatedAt,
-		Unread:    true,
+		Unread:    false,
 	}
 	return WatchedItem{Item: item, State: state, ReviewDecision: n.ReviewDecision, CIStatus: ci, CommentCount: n.Comments.TotalCount, Actor: actor}
 }
@@ -141,27 +264,32 @@ func normalizeCI(s string) string {
 	}
 }
 
-// MyPRs lists open pull requests authored by the viewer.
+func since14d() string {
+	return time.Now().UTC().AddDate(0, 0, -14).Format("2006-01-02")
+}
+
+// MyPRs lists recently updated pull requests authored by the viewer (all states).
 func (c *GQLClient) MyPRs(ctx context.Context) ([]WatchedItem, error) {
-	q := `query { viewer { pullRequests(first: 50, states: [OPEN], orderBy: {field: UPDATED_AT, direction: DESC}) { nodes {
+	q := fmt.Sprintf(`query { search(query: "is:pr author:@me updated:>=%s", type: ISSUE, first: 50) { nodes { ... on PullRequest {
 		number title url updatedAt state isDraft reviewDecision
 		comments { totalCount }
 		latestReviews(last: 5) { nodes { state author { login } } }
 		commits(last:1) { nodes { commit { statusCheckRollup { state } } } }
 		repository { nameWithOwner }
-	} } } }`
+	} } } }`, since14d())
 	var out struct {
-		Viewer struct {
-			PullRequests struct {
-				Nodes []prNode `json:"nodes"`
-			} `json:"pullRequests"`
-		} `json:"viewer"`
+		Search struct {
+			Nodes []prNode `json:"nodes"`
+		} `json:"search"`
 	}
 	if err := c.do(ctx, q, nil, &out); err != nil {
 		return nil, fmt.Errorf("my prs: %w", err)
 	}
-	items := make([]WatchedItem, 0, len(out.Viewer.PullRequests.Nodes))
-	for _, n := range out.Viewer.PullRequests.Nodes {
+	items := make([]WatchedItem, 0, len(out.Search.Nodes))
+	for _, n := range out.Search.Nodes {
+		if n.Number == 0 {
+			continue
+		}
 		items = append(items, n.watched(model.SourceMyPR, "authored"))
 	}
 	return items, nil
@@ -194,50 +322,91 @@ func (c *GQLClient) ReviewRequests(ctx context.Context) ([]WatchedItem, error) {
 	return items, nil
 }
 
-// MyIssues lists open issues assigned to / involving the viewer.
+func issueNodeToWatched(n struct {
+	Number    int       `json:"number"`
+	Title     string    `json:"title"`
+	URL       string    `json:"url"`
+	UpdatedAt time.Time `json:"updatedAt"`
+	State     string    `json:"state"`
+	Comments  struct {
+		TotalCount int `json:"totalCount"`
+	} `json:"comments"`
+	Repository struct {
+		NameWithOwner string `json:"nameWithOwner"`
+	} `json:"repository"`
+}, reason string) WatchedItem {
+	state := "open"
+	if n.State == "CLOSED" {
+		state = "closed"
+	}
+	return WatchedItem{
+		Item: model.Item{
+			Key: fmt.Sprintf("%s:%s#%d", model.SourceMyIssue, n.Repository.NameWithOwner, n.Number), Source: model.SourceMyIssue, Kind: model.KindIssue, Repo: n.Repository.NameWithOwner, Number: n.Number,
+			Title: sanitize.Line(n.Title), Reason: reason, State: state, WebURL: n.URL, UpdatedAt: n.UpdatedAt, Unread: false,
+		},
+		State: state, CommentCount: n.Comments.TotalCount,
+	}
+}
+
+// MyIssues lists recently updated issues authored by or assigned to the viewer (all states).
 func (c *GQLClient) MyIssues(ctx context.Context) ([]WatchedItem, error) {
-	q := `query { viewer { issues(first: 50, states: [OPEN], orderBy: {field: UPDATED_AT, direction: DESC}) { nodes {
-		number title url updatedAt state
-		comments { totalCount }
-		repository { nameWithOwner }
-	} } } }`
-	var out struct {
-		Viewer struct {
-			Issues struct {
-				Nodes []struct {
-					Number    int       `json:"number"`
-					Title     string    `json:"title"`
-					URL       string    `json:"url"`
-					UpdatedAt time.Time `json:"updatedAt"`
-					State     string    `json:"state"`
-					Comments  struct {
-						TotalCount int `json:"totalCount"`
-					} `json:"comments"`
-					Repository struct {
-						NameWithOwner string `json:"nameWithOwner"`
-					} `json:"repository"`
-				} `json:"nodes"`
-			} `json:"issues"`
-		} `json:"viewer"`
+	type issueNode struct {
+		Number    int       `json:"number"`
+		Title     string    `json:"title"`
+		URL       string    `json:"url"`
+		UpdatedAt time.Time `json:"updatedAt"`
+		State     string    `json:"state"`
+		Comments  struct {
+			TotalCount int `json:"totalCount"`
+		} `json:"comments"`
+		Repository struct {
+			NameWithOwner string `json:"nameWithOwner"`
+		} `json:"repository"`
 	}
-	if err := c.do(ctx, q, nil, &out); err != nil {
-		return nil, fmt.Errorf("my issues: %w", err)
-	}
-	items := make([]WatchedItem, 0, len(out.Viewer.Issues.Nodes))
-	for _, n := range out.Viewer.Issues.Nodes {
-		state := "open"
-		if n.State == "CLOSED" {
-			state = "closed"
+	run := func(query string, reason string) ([]WatchedItem, error) {
+		q := fmt.Sprintf(`query { search(query: %q, type: ISSUE, first: 50) { nodes { ... on Issue {
+			number title url updatedAt state
+			comments { totalCount }
+			repository { nameWithOwner }
+		} } } }`, query)
+		var out struct {
+			Search struct {
+				Nodes []issueNode `json:"nodes"`
+			} `json:"search"`
 		}
-		items = append(items, WatchedItem{
-			Item: model.Item{
-				Key: fmt.Sprintf("%s:%s#%d", model.SourceMyIssue, n.Repository.NameWithOwner, n.Number), Source: model.SourceMyIssue, Kind: model.KindIssue, Repo: n.Repository.NameWithOwner, Number: n.Number,
-				Title: sanitize.Line(n.Title), Reason: "assigned", State: state, WebURL: n.URL, UpdatedAt: n.UpdatedAt, Unread: true,
-			},
-			State: state, CommentCount: n.Comments.TotalCount,
-		})
+		if err := c.do(ctx, q, nil, &out); err != nil {
+			return nil, err
+		}
+		res := make([]WatchedItem, 0, len(out.Search.Nodes))
+		for _, n := range out.Search.Nodes {
+			if n.Number == 0 {
+				continue
+			}
+			res = append(res, issueNodeToWatched(n, reason))
+		}
+		return res, nil
 	}
-	return items, nil
+	since := since14d()
+	byKey := map[string]WatchedItem{}
+	for _, q := range []struct{ q, reason string }{
+		{"is:issue author:@me updated:>=" + since, "authored"},
+		{"is:issue assignee:@me updated:>=" + since, "assigned"},
+	} {
+		items, err := run(q.q, q.reason)
+		if err != nil {
+			return nil, fmt.Errorf("my issues (%s): %w", q.reason, err)
+		}
+		for _, it := range items {
+			if _, exists := byKey[it.Item.Key]; !exists {
+				byKey[it.Item.Key] = it
+			}
+		}
+	}
+	out := make([]WatchedItem, 0, len(byKey))
+	for _, it := range byKey {
+		out = append(out, it)
+	}
+	return out, nil
 }
 
 // MyDiscussions lists recent discussions the viewer participates in.
@@ -281,7 +450,7 @@ func (c *GQLClient) MyDiscussions(ctx context.Context) ([]WatchedItem, error) {
 		items = append(items, WatchedItem{
 			Item: model.Item{
 				Key: fmt.Sprintf("%s:%s#%d", model.SourceMyDiscussion, n.Repository.NameWithOwner, n.Number), Source: model.SourceMyDiscussion, Kind: model.KindDiscussion, Repo: n.Repository.NameWithOwner, Number: n.Number,
-				Title: sanitize.Line(n.Title), Reason: "authored", State: "open", WebURL: n.URL, UpdatedAt: n.UpdatedAt, Unread: true,
+				Title: sanitize.Line(n.Title), Reason: "authored", State: "open", WebURL: n.URL, UpdatedAt: n.UpdatedAt, Unread: false,
 			},
 			State: "open", CommentCount: n.Comments.TotalCount, AnswerID: answer,
 		})

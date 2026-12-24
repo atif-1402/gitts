@@ -10,7 +10,7 @@ import (
 
 // schemaVersion is the version this build expects. Bump it and append a
 // migration to change the schema; Open applies anything missing.
-const schemaVersion = 1
+const schemaVersion = 2
 
 // migration is one versioned, forward-only schema change.
 type migration struct {
@@ -68,6 +68,13 @@ CREATE TABLE comments_cache (
 	body       TEXT NOT NULL,
 	fetched_at TIMESTAMP NOT NULL
 );
+`,
+	},
+	{
+		name: "attention_flag",
+		sql: `
+ALTER TABLE items ADD COLUMN attention INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_items_attention ON items(attention);
 `,
 	},
 }
