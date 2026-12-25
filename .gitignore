@@ -15,3 +15,7 @@ coverage.*
 # Editor and OS noise
 *.swp
 .DS_Store
+
+# Planning prompts (do not commit)
+/gitts-go-prompt.md
+/*-prompt.md
