@@ -89,6 +89,19 @@ func (s Style) Padding() int {
 	return s.padding
 }
 
+// WrapMark returns a continuation marker used when a single token must be hard-broken.
+func (s Style) WrapMark() string {
+	if s.plain {
+		return "\\"
+	}
+	switch s.mode {
+	case ModeASCII:
+		return "\\"
+	default:
+		return "↪"
+	}
+}
+
 // Plain reports whether glyphs are suppressed altogether.
 func (s Style) Plain() bool { return s.plain }
 

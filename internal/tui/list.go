@@ -40,6 +40,11 @@ func (m Model) viewContent() string {
 	return out
 }
 
+type headerSeg struct {
+	text string
+	dim  bool
+}
+
 func (m Model) renderHeader(w int) string {
 	left := "gitts"
 	if m.opts.Login != "" {
@@ -58,55 +63,224 @@ func (m Model) renderHeader(w int) string {
 		}
 		sync = fmt.Sprintf("synced %ds ago", int(ago.Seconds()))
 	}
-	rightParts := []string{dot + " " + daemon, sync}
+
+	// Degrade gracefully by dropping whole segments (never cut words).
+	// Priority (drop first): rate limit, then countdown, then "synced".
+	segments := []headerSeg{{text: dot + " " + daemon, dim: false}, {text: sync, dim: true}}
 	if m.opts.NextPoll > 0 {
-		rightParts = append(rightParts, fmt.Sprintf("next %ds", int(m.opts.NextPoll.Seconds())))
+		segments = append(segments, headerSeg{text: fmt.Sprintf("next %ds", int(m.opts.NextPoll.Seconds())), dim: true})
 	}
 	if m.opts.RateLimit != "" {
-		rightParts = append(rightParts, "rate "+sanitizeLine(m.opts.RateLimit))
+		segments = append(segments, headerSeg{text: "rate " + sanitizeLine(m.opts.RateLimit), dim: true})
 	}
-	var right string
-	if m.theme.NoColor {
-		right = strings.Join(rightParts, "  ")
-	} else if m.opts.DaemonAlive {
-		right = m.theme.OK.Render(dot) + " " + daemon + "  " + m.theme.TopBarDim.Render(strings.Join(rightParts[1:], "  "))
-	} else {
-		right = m.theme.Bad.Render(dot) + " " + daemon + "  " + m.theme.TopBarDim.Render(strings.Join(rightParts[1:], "  "))
+	keep := make([]bool, len(segments))
+	for i := range keep {
+		keep[i] = true
+	}
+	chosen := filterHeaderSegs(segments, keep)
+	for _, drop := range []int{3, 2, 1} { // rate, countdown, synced
+		if fitsHeaderSegs(left, chosen, w) {
+			break
+		}
+		if drop < len(keep) {
+			keep[drop] = false
+		}
+		chosen = filterHeaderSegs(segments, keep)
+	}
+	if !fitsHeaderSegs(left, chosen, w) {
+		chosen = []headerSeg{{text: dot + " " + daemon, dim: false}}
+	}
+	if !fitsHeaderSegs(left, chosen, w) {
+		// narrow: keep just "gitts"
+		chosen = nil
+		left = "gitts"
+	}
+	// If login makes it too wide, drop login before cutting words.
+	if !fitsHeaderSegs(left, chosen, w) && m.opts.Login != "" {
+		left = "gitts"
+	}
+	if !fitsHeaderSegs(left, chosen, w) {
+		chosen = nil
+	}
+
+	right := m.renderHeaderSegments(chosen)
+	if right == "" {
+		return padRight(m.theme.TopBar.Render(truncWord(left, w)), w)
 	}
 	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 1 {
 		gap = 1
 	}
 	line := m.theme.TopBar.Render(left) + strings.Repeat(" ", gap) + right
-	return truncateDisplay(line, w)
+	if lipgloss.Width(line) > w {
+		// drop right side entirely rather than cut words
+		line = m.theme.TopBar.Render(truncWord(left, w))
+	}
+	return padRight(line, w)
+}
+
+func filterHeaderSegs(segments []headerSeg, keep []bool) []headerSeg {
+	var out []headerSeg
+	for i, s := range segments {
+		if i < len(keep) && keep[i] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func fitsHeaderSegs(left string, segs []headerSeg, w int) bool {
+	right := ""
+	for i, s := range segs {
+		if i > 0 {
+			right += "  "
+		}
+		right += s.text
+	}
+	if right == "" {
+		return lipgloss.Width(left) <= w
+	}
+	return lipgloss.Width(left)+1+lipgloss.Width(right) <= w
+}
+
+func (m Model) renderHeaderSegments(segs []headerSeg) string {
+	if len(segs) == 0 {
+		return ""
+	}
+	var parts []string
+	for i, s := range segs {
+		text := s.text
+		if i == 0 {
+			if m.theme.NoColor {
+				parts = append(parts, text)
+			} else if m.opts.DaemonAlive {
+				parts = append(parts, m.theme.OK.Render("●")+" "+strings.TrimPrefix(text, "● "))
+			} else {
+				parts = append(parts, m.theme.Bad.Render("●")+" "+strings.TrimPrefix(text, "● "))
+			}
+			continue
+		}
+		if m.theme.NoColor || !s.dim {
+			parts = append(parts, text)
+		} else {
+			parts = append(parts, m.theme.TopBarDim.Render(text))
+		}
+	}
+	return strings.Join(parts, "  ")
 }
 
 func (m Model) renderTabs(w int) string {
-	parts := make([]string, 0, tabCount)
+	type tabSeg struct {
+		tab  Tab
+		text string
+	}
+	all := make([]tabSeg, 0, tabCount)
 	for i := Tab(0); i < tabCount; i++ {
 		label := fmt.Sprintf("%s %d", i.String(), m.tabs[i].count)
 		if i == m.active {
-			parts = append(parts, m.theme.TabActive.Render("["+label+"]"))
+			all = append(all, tabSeg{tab: i, text: m.theme.TabActive.Render("[" + label + "]")})
 		} else {
-			parts = append(parts, m.theme.TabInactive.Render(" "+label+" "))
+			all = append(all, tabSeg{tab: i, text: m.theme.TabInactive.Render(" " + label + " ")})
 		}
 	}
-	line := strings.Join(parts, " ")
-	return truncateDisplay(line, w)
+	render := func(segs []tabSeg) string {
+		parts := make([]string, 0, len(segs))
+		for _, s := range segs {
+			parts = append(parts, s.text)
+		}
+		return strings.Join(parts, " ")
+	}
+	segs := all
+	if lipgloss.Width(render(segs)) <= w {
+		return padRight(render(segs), w)
+	}
+	// Drop non-active tabs from the right, then left.
+	for len(segs) > 1 && lipgloss.Width(render(segs)) > w {
+		removed := false
+		for i := len(segs) - 1; i >= 0; i-- {
+			if segs[i].tab != m.active {
+				segs = append(segs[:i], segs[i+1:]...)
+				removed = true
+				break
+			}
+		}
+		if !removed {
+			break
+		}
+	}
+	line := render(segs)
+	if lipgloss.Width(line) > w {
+		// keep only active tab label as plain text
+		for i := Tab(0); i < tabCount; i++ {
+			if i == m.active {
+				line = truncWord(fmt.Sprintf("[%s %d]", i.String(), m.tabs[i].count), w)
+				break
+			}
+		}
+	}
+	return padRight(line, w)
 }
 
 func (m Model) renderFooter(w int) string {
-	help := "j/k move  enter open  o browser  r read  d done  ? help  q quit"
+	// Drop whole segments in priority order (never cut words).
+	// Priority (drop first): read, done, browser, open, help, move; keep quit last.
+	full := []string{"j/k move", "enter open", "o browser", "r read", "d done", "? help", "q quit"}
 	if m.showHelp {
-		help = "esc close help  j/k scroll"
+		full = []string{"esc close", "j/k scroll"}
 	}
+	segs := append([]string{}, full...)
+	dropOrder := []string{"r read", "d done", "o browser", "enter open", "? help", "j/k move", "esc close", "j/k scroll"}
 	pos := m.positionText()
-	left := m.renderFooterKeys(help)
-	gap := w - lipgloss.Width(left) - lipgloss.Width(pos)
-	if gap < 1 {
-		gap = 1
+
+	render := func(withPos bool) string {
+		left := m.renderFooterKeys(strings.Join(segs, "  "))
+		if withPos {
+			gap := w - lipgloss.Width(left) - lipgloss.Width(pos)
+			if gap >= 1 {
+				return left + strings.Repeat(" ", gap) + m.theme.FooterDim.Render(pos)
+			}
+		}
+		return left
 	}
-	return truncateDisplay(left+strings.Repeat(" ", gap)+m.theme.FooterDim.Render(pos), w)
+
+	for {
+		line := render(true)
+		if lipgloss.Width(line) <= w {
+			return padRight(line, w)
+		}
+		// drop position by trying without it
+		line = render(false)
+		if lipgloss.Width(line) <= w {
+			return padRight(line, w)
+		}
+		// drop segments by priority
+		dropped := false
+		for _, d := range dropOrder {
+			idx := indexOf(segs, d)
+			if idx >= 0 && len(segs) > 1 {
+				segs = append(segs[:idx], segs[idx+1:]...)
+				dropped = true
+				break
+			}
+		}
+		if !dropped {
+			if len(segs) > 1 {
+				segs = segs[:len(segs)-1]
+				continue
+			}
+			// last resort: single segment still too wide, truncate at word boundary
+			return padRight(truncWord(render(false), w), w)
+		}
+	}
+}
+
+func indexOf(ss []string, s string) int {
+	for i, v := range ss {
+		if v == s {
+			return i
+		}
+	}
+	return -1
 }
 
 func (m Model) renderFooterKeys(s string) string {
@@ -213,8 +387,11 @@ func (m Model) renderPanel(title, content string, w, h int, focused bool) string
 	titleText := " " + sanitizeLine(title) + " "
 	topFill := innerW - lipgloss.Width(titleText)
 	if topFill < 0 {
-		titleText = truncateDisplay(titleText, innerW)
+		titleText = truncWord(titleText, innerW)
 		topFill = innerW - lipgloss.Width(titleText)
+	}
+	if topFill < 0 {
+		topFill = 0
 	}
 	top := borderStyle.Render("╭") + titleStyle.Render(titleText) + borderStyle.Render(strings.Repeat("─", max(0, topFill))+"╮")
 	bottom := borderStyle.Render("╰" + strings.Repeat("─", innerW) + "╯")
@@ -632,11 +809,23 @@ func (m Model) detailLines(it model.Item, w int) []string {
 		if strings.TrimSpace(value) == "" {
 			return
 		}
-		lines = append(lines, truncateDisplay(m.theme.Dim.Render(label+": ")+m.theme.Normal.Render(sanitizeLine(value)), w))
+		value = sanitizeLine(value)
+		full := label + ": " + value
+		if lipgloss.Width(full) > w {
+			// keep label, wrap/trunc value at word boundary
+			avail := w - lipgloss.Width(label+": ")
+			if avail < 4 {
+				lines = append(lines, m.theme.Dim.Render(truncWord(full, w)))
+				return
+			}
+			value = truncWord(value, avail)
+		}
+		lines = append(lines, m.theme.Dim.Render(label+": ")+m.theme.Normal.Render(value))
 	}
 	// Full wrapped title
 	title := sanitizeLine(it.Title)
-	for _, l := range wrapText(title, w) {
+	cont := m.icons.WrapMark()
+	for _, l := range wrapText(title, w, cont) {
 		lines = append(lines, m.theme.Normal.Render(l))
 	}
 	if it.Repo != "" {
@@ -647,7 +836,12 @@ func (m Model) detailLines(it model.Item, w int) []string {
 		add("Repo", ref)
 	}
 	if it.State != "" {
-		lines = append(lines, truncateDisplay(m.theme.Dim.Render("State: ")+m.theme.StateStyle(it.State).Render(sanitizeLine(it.State)), w))
+		state := sanitizeLine(it.State)
+		plain := "State: " + state
+		if lipgloss.Width(plain) > w {
+			state = truncWord(state, w-lipgloss.Width("State: "))
+		}
+		lines = append(lines, m.theme.Dim.Render("State: ")+m.theme.StateStyle(it.State).Render(state))
 	}
 	if it.Reason != "" {
 		add("Reason", strings.ReplaceAll(it.Reason, "_", " "))
@@ -663,7 +857,7 @@ func (m Model) detailLines(it model.Item, w int) []string {
 	}
 	if it.WebURL != "" {
 		lines = append(lines, m.theme.Dim.Render("URL:"))
-		for _, l := range wrapText(sanitizeLine(it.WebURL), w) {
+		for _, l := range wrapText(sanitizeLine(it.WebURL), w, cont) {
 			lines = append(lines, m.theme.Dim.Render(l))
 		}
 	}
@@ -673,10 +867,11 @@ func (m Model) detailLines(it model.Item, w int) []string {
 	return lines
 }
 
-func wrapText(s string, w int) []string {
+func wrapText(s string, w int, cont string) []string {
 	if w <= 1 {
-		return []string{s}
+		return []string{sanitizeLine(s)}
 	}
+	s = sanitizeLine(s)
 	words := strings.Fields(s)
 	if len(words) == 0 {
 		return []string{""}
@@ -684,6 +879,15 @@ func wrapText(s string, w int) []string {
 	var lines []string
 	cur := ""
 	for _, word := range words {
+		if lipgloss.Width(word) > w {
+			// Flush current line, then hard-break the long token.
+			if cur != "" {
+				lines = append(lines, cur)
+				cur = ""
+			}
+			lines = append(lines, hardBreakToken(word, w, cont)...)
+			continue
+		}
 		if cur == "" {
 			cur = word
 			continue
@@ -698,29 +902,57 @@ func wrapText(s string, w int) []string {
 	if cur != "" {
 		lines = append(lines, cur)
 	}
-	// hard wrap long single tokens
-	var out []string
-	for _, l := range lines {
-		for lipgloss.Width(l) > w {
-			out = append(out, truncateDisplay(l, w))
-			// advance by w runes roughly; simple
-			l = tailByWidth(l, w)
-		}
-		out = append(out, l)
-	}
-	return out
+	return lines
 }
 
-func tailByWidth(s string, skip int) string {
-	cur := 0
-	for i, r := range s {
-		rw := lipgloss.Width(string(r))
-		if cur+rw > skip {
-			return s[i:]
-		}
-		cur += rw
+// hardBreakToken breaks a single token longer than w. Continuation lines are
+// prefixed with cont (a continuation glyph from internal/icons) so the break is visible.
+func hardBreakToken(token string, w int, cont string) []string {
+	if w <= 1 {
+		return []string{token}
 	}
-	return ""
+	var out []string
+	rest := token
+	first := true
+	for rest != "" {
+		prefix := ""
+		limit := w
+		if !first {
+			prefix = cont
+			limit = w - lipgloss.Width(prefix)
+			if limit < 1 {
+				limit = 1
+			}
+		}
+		var b strings.Builder
+		cur := 0
+		cut := 0
+		for i, r := range rest {
+			rw := lipgloss.Width(string(r))
+			if cur+rw > limit {
+				cut = i
+				break
+			}
+			b.WriteRune(r)
+			cur += rw
+			cut = i + len(string(r))
+		}
+		if cut <= 0 {
+			// should not happen, but avoid infinite loop
+			out = append(out, prefix+rest)
+			break
+		}
+		out = append(out, prefix+b.String())
+		rest = rest[cut:]
+		first = false
+		if rest == "" {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return []string{""}
+	}
+	return out
 }
 
 func fitLines(lines []string, w, h int) []string {
@@ -1010,6 +1242,41 @@ func truncateDisplay(s string, w int) string {
 		b.WriteRune(r)
 		cur += rw
 	}
+	return b.String() + "…"
+}
+
+// truncWord truncates at a word boundary when possible (no mid-word cuts).
+// Used for header/footer/title text where cutting words is not acceptable.
+func truncWord(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) <= w {
+		return s
+	}
+	if w <= 1 {
+		return "…"
+	}
+	// Try to cut at last space that fits.
+	target := w - 1 // leave room for ellipsis
+	best := ""
+	cur := 0
+	var b strings.Builder
+	for _, r := range s {
+		rw := lipgloss.Width(string(r))
+		if cur+rw > target {
+			break
+		}
+		b.WriteRune(r)
+		cur += rw
+		if r == ' ' {
+			best = strings.TrimRight(b.String(), " ")
+		}
+	}
+	if best != "" {
+		return best + "…"
+	}
+	// No space found; hard cut only as absolute fallback.
 	return b.String() + "…"
 }
 

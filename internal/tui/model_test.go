@@ -230,3 +230,30 @@ func TestTUILiveLoopQuitWithTeatest(t *testing.T) {
 	tm.Type("q")
 	tm.WaitFinished(t, teatest.WithFinalTimeout(2*time.Second))
 }
+
+func TestTUIDumpLineWidths(t *testing.T) {
+	now := fixedNow()
+	sizes := []struct{ w, h int }{{200, 50}, {140, 40}, {100, 30}, {80, 24}, {60, 15}}
+	for _, sz := range sizes {
+		for _, noColor := range []bool{false, true} {
+			name := fmt.Sprintf("%dx%d", sz.w, sz.h)
+			if noColor {
+				name += "_nocolor"
+			}
+			t.Run(name, func(t *testing.T) {
+				m := New(Options{Store: DemoStore(now), IconStyle: icons.New(icons.ModeUnicode, 1, false), Now: func() time.Time { return now }, Start: now.Add(-10 * time.Millisecond), NoColor: noColor, Login: "demo", DaemonAlive: true, NextPoll: 42 * time.Second, RateLimit: "4821", ThemeName: "ansi", Selection: "bar", Density: "comfortable", DefaultTab: "inbox", InitialWidth: sz.w, InitialHeight: sz.h})
+				m = LoadSync(m)
+				got := m.View().Content
+				lines := strings.Split(got, "\n")
+				if len(lines) != sz.h {
+					t.Fatalf("lines=%d want %d", len(lines), sz.h)
+				}
+				for i, line := range lines {
+					if w := lipgloss.Width(line); w != sz.w {
+						t.Fatalf("line %d width=%d want %d\nline=%q", i, w, sz.w, line)
+					}
+				}
+			})
+		}
+	}
+}
