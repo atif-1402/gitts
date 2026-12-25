@@ -33,8 +33,11 @@ func (m Model) viewContent() string {
 	}
 	body := m.renderBodyLayout(w, bodyH)
 	out := strings.Join([]string{header, tabs, body, footer}, "\n")
-	// enforce exact height
-	return fitHeight(out, w, h)
+	out = fitHeight(out, w, h)
+	if m.toast != "" && !m.now().After(m.toastUntil) {
+		out = m.overlayToast(out, w, h)
+	}
+	return out
 }
 
 func (m Model) renderHeader(w int) string {
@@ -62,16 +65,13 @@ func (m Model) renderHeader(w int) string {
 	if m.opts.RateLimit != "" {
 		rightParts = append(rightParts, "rate "+sanitizeLine(m.opts.RateLimit))
 	}
-	right := strings.Join(rightParts, "  ")
+	var right string
 	if m.theme.NoColor {
-		// no color dot still conveys via text; keep dot char
+		right = strings.Join(rightParts, "  ")
 	} else if m.opts.DaemonAlive {
 		right = m.theme.OK.Render(dot) + " " + daemon + "  " + m.theme.TopBarDim.Render(strings.Join(rightParts[1:], "  "))
 	} else {
 		right = m.theme.Bad.Render(dot) + " " + daemon + "  " + m.theme.TopBarDim.Render(strings.Join(rightParts[1:], "  "))
-	}
-	if m.theme.NoColor {
-		right = strings.Join(rightParts, "  ")
 	}
 	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 1 {
@@ -240,8 +240,6 @@ func (m Model) renderPanel(title, content string, w, h int, focused bool) string
 	return b.String()
 }
 
-func (m Model) listInnerHeight(h int) int { return max(1, h-2) }
-
 func (m Model) renderListContent(innerW, innerH int) string {
 	ts := m.tabs[m.active]
 	if !ts.loaded {
@@ -276,9 +274,6 @@ func (m Model) renderListContent(innerW, innerH int) string {
 		r := ts.rows[i]
 		if r.kind == rowHeader {
 			lines = append(lines, m.renderSectionHeader(r.header, textW))
-			if comfortable {
-				// headers take 1 line; add spacer? no, keep compact
-			}
 			continue
 		}
 		selected := i == ts.cursor
@@ -310,7 +305,7 @@ func ensureCursorVisible(ts tabState, visibleRows int) tabState {
 	return ts
 }
 
-func (m Model) isComfortable(innerW, innerH int) bool {
+func (m Model) isComfortable(_ int, innerH int) bool {
 	switch strings.ToLower(strings.TrimSpace(m.opts.Density)) {
 	case "compact":
 		return false
@@ -449,7 +444,7 @@ func (m Model) renderItemComfortable(it model.Item, selected bool, w int) []stri
 	return []string{line1, line2}
 }
 
-func (m Model) colorizeTitleLine(it model.Item, glyph, title, age, newBadge string, w int) string {
+func (m Model) colorizeTitleLine(_ model.Item, glyph, title, age, newBadge string, w int) string {
 	left := glyph + " " + sanitizeLine(title)
 	if newBadge != "" {
 		left += m.theme.Accent.Render(newBadge)
@@ -475,7 +470,7 @@ func (m Model) colorizeTitleLine(it model.Item, glyph, title, age, newBadge stri
 
 func (m Model) colorizeMetaLine(it model.Item, w int) string {
 	repo := sanitizeLine(it.Repo)
-	ref := repo
+	var ref string
 	if it.Number > 0 && repo != "" {
 		parts := strings.SplitN(repo, "/", 2)
 		if len(parts) == 2 {
@@ -1023,13 +1018,6 @@ func truncPad(s string, w int) string {
 	return padRight(s, w)
 }
 
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 func stripANSI(s string) string {
 	// Minimal: our no-color path should not produce ANSI. Keep as fallback.
 	// But avoid importing ansi package; this is only used in no-color fallback.
@@ -1049,4 +1037,41 @@ func stripANSI(s string) string {
 		out = append(out, r)
 	}
 	return string(out)
+}
+
+func (m Model) overlayToast(screen string, w, h int) string {
+	msg := sanitizeLine(m.toast)
+	boxW := lipgloss.Width(msg) + 4
+	if boxW > w-4 {
+		boxW = w - 4
+	}
+	if boxW < 10 {
+		boxW = 10
+	}
+	inner := boxW - 2
+	title := " notice "
+	top := "╭" + title + strings.Repeat("─", max(0, inner-lipgloss.Width(title))) + "╮"
+	bot := "╰" + strings.Repeat("─", inner) + "╯"
+	mid := "│" + padRight(truncateDisplay(" "+msg, inner), inner) + "│"
+	box := []string{m.theme.BorderFocus.Render(top), m.theme.BorderFocus.Render(mid), m.theme.BorderFocus.Render(bot)}
+	lines := strings.Split(screen, "\n")
+	start := h - len(box) - 1
+	if start < 0 {
+		start = 0
+	}
+	for i, bl := range box {
+		row := start + i
+		if row < 0 || row >= len(lines) {
+			continue
+		}
+		line := lines[row]
+		x := w - lipgloss.Width(bl) - 1
+		if x < 0 {
+			x = 0
+		}
+		// overlay by replacing right side
+		prefix := truncateDisplay(padRight(line, x), x)
+		lines[row] = prefix + bl
+	}
+	return strings.Join(lines, "\n")
 }
