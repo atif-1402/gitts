@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,12 +36,18 @@ func (app *App) newInstallCmd() *cobra.Command {
 			}
 			switch m {
 			case "systemd":
-				return installSystemd(cmd, home, exe, !noStart)
+				if err := installSystemd(cmd, home, exe, !noStart); err != nil {
+					return err
+				}
 			case "autostart":
-				return installAutostart(cmd, home, exe)
+				if err := installAutostart(cmd, home, exe); err != nil {
+					return err
+				}
 			default:
 				return &usageError{fmt.Errorf("unknown --method %q (want systemd|autostart|auto)", method)}
 			}
+			warnPATH(cmd.OutOrStdout(), filepath.Dir(exe), os.Getenv)
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&method, "method", "auto", "install method: systemd|autostart|auto")
@@ -227,4 +234,26 @@ func (app *App) newLogsCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "follow logs")
 	return cmd
+}
+
+func warnPATH(w io.Writer, dir string, getenv func(string) string) {
+	if dir == "" || dir == "." || dirOnPATH(dir, getenv("PATH")) {
+		return
+	}
+	_, _ = fmt.Fprintln(w, "warning: "+dir+" is not on $PATH; gitts may not be found in new shells")
+	_, _ = fmt.Fprintf(w, "  bash/zsh: export PATH=%q:$PATH   (add to ~/.bashrc or ~/.zshrc)\n", dir)
+	_, _ = fmt.Fprintf(w, "  fish:     fish_add_path %s\n", dir)
+}
+
+func dirOnPATH(dir string, pathEnv string) bool {
+	dir = filepath.Clean(dir)
+	for _, p := range filepath.SplitList(pathEnv) {
+		if p == "" {
+			continue
+		}
+		if filepath.Clean(p) == dir {
+			return true
+		}
+	}
+	return false
 }
