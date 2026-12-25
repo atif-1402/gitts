@@ -81,6 +81,7 @@ func runDoctor(ctx context.Context, cfg config.Config, dbPath string) []doctorCh
 	checks = append(checks, checkDND(ctx))
 	checks = append(checks, checkService())
 	checks = append(checks, checkStore(ctx, dbPath)...)
+	checks = append(checks, checkPath())
 	checks = append(checks, checkOldBash())
 	return checks
 }
@@ -339,6 +340,27 @@ func checkStore(ctx context.Context, dbPath string) []doctorCheck {
 	total, _ := st.Count(ctx, store.Filter{})
 	unread, _ := st.Count(ctx, store.Filter{UnreadOnly: true})
 	return []doctorCheck{{Name: "store", Status: "pass", Detail: fmt.Sprintf("path=%s size=%dB items=%d unread=%d", dbPath, size, total, unread)}}
+}
+
+func checkPath() doctorCheck {
+	return checkPathWith(exec.LookPath, os.Executable)
+}
+
+func checkPathWith(lookPath func(string) (string, error), executable func() (string, error)) doctorCheck {
+	p, err := lookPath("gitts")
+	if err == nil {
+		return doctorCheck{Name: "path", Status: "pass", Detail: "gitts resolves on PATH: " + p}
+	}
+	dir := "~/.local/bin"
+	if exe, err := executable(); err == nil && exe != "" {
+		dir = filepath.Dir(exe)
+	}
+	return doctorCheck{
+		Name:   "path",
+		Status: "warn",
+		Detail: "gitts not found on $PATH",
+		Hint:   fmt.Sprintf("bash/zsh: export PATH=%q:$PATH (add to ~/.bashrc or ~/.zshrc); fish: fish_add_path %s", dir, dir),
+	}
 }
 
 func checkOldBash() doctorCheck {
