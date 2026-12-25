@@ -6,9 +6,11 @@ import (
 	"testing"
 
 	"github.com/atif-1402/gitts/internal/config"
+	"github.com/atif-1402/gitts/internal/testutil"
 )
 
 func TestMigrateOldBashScript(t *testing.T) {
+	testutil.Isolate(t)
 	home := t.TempDir()
 	binDir := filepath.Join(home, ".local", "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -46,6 +48,7 @@ func TestMigrateOldBashScript(t *testing.T) {
 }
 
 func TestMigrateOldBashScriptNoopWhenNotBash(t *testing.T) {
+	testutil.Isolate(t)
 	home := t.TempDir()
 	binDir := filepath.Join(home, ".local", "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -72,6 +75,7 @@ func TestMigrateOldBashScriptNoopWhenNotBash(t *testing.T) {
 }
 
 func TestMigrateOldBashScriptPreservesOldStateAndStorePath(t *testing.T) {
+	testutil.Isolate(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))

@@ -4,9 +4,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/atif-1402/gitts/internal/testutil"
 )
 
 func TestTerminalCommandDiscovery(t *testing.T) {
+	testutil.Isolate(t)
 	look := func(dir string, names ...string) func(string) (string, error) {
 		return func(name string) (string, error) {
 			for _, n := range names {

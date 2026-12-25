@@ -18,6 +18,7 @@ import (
 	"github.com/atif-1402/gitts/internal/notify"
 	"github.com/atif-1402/gitts/internal/poller"
 	"github.com/atif-1402/gitts/internal/store"
+	"github.com/atif-1402/gitts/internal/testutil"
 )
 
 type fakeNotifier struct {
@@ -63,6 +64,7 @@ func (f *fakeNotifier) Calls() [][]model.Item {
 }
 
 func TestSweepSnoozesNotifiesOnceAfterExpiry(t *testing.T) {
+	testutil.Isolate(t)
 	// Fake clock: no sleeps, deterministic expiry.
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	st, err := store.Open(filepath.Join(t.TempDir(), "gitts.db"))
@@ -128,6 +130,7 @@ func TestSweepSnoozesNotifiesOnceAfterExpiry(t *testing.T) {
 }
 
 func TestSweepSnoozesRestartRearmsFromStore(t *testing.T) {
+	testutil.Isolate(t)
 	// Simulate: snooze was set, daemon stopped, time passed, new daemon starts.
 	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	st, err := store.Open(filepath.Join(t.TempDir(), "gitts.db"))
@@ -178,6 +181,7 @@ func notificationJSON(id, repo string, number int, title, reason string) string 
 }
 
 func TestPollEmitsAndNotifierCalled(t *testing.T) {
+	testutil.Isolate(t)
 	st, err := store.Open(filepath.Join(t.TempDir(), "gitts.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
@@ -234,6 +238,7 @@ func TestPollEmitsAndNotifierCalled(t *testing.T) {
 }
 
 func TestDBusUnavailableKeepsPolling(t *testing.T) {
+	testutil.Isolate(t)
 	st, err := store.Open(filepath.Join(t.TempDir(), "gitts.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
@@ -293,6 +298,7 @@ func TestDBusUnavailableKeepsPolling(t *testing.T) {
 }
 
 func TestActionRoutesToHandler(t *testing.T) {
+	testutil.Isolate(t)
 	// Real store + fake GitHub API: "read" action must PATCH and update store.
 	var (
 		mu     sync.Mutex

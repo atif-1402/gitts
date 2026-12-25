@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/atif-1402/gitts/internal/testutil"
 )
 
 func writeFakeNotifySend(t *testing.T, script string) string {
@@ -22,6 +24,7 @@ func writeFakeNotifySend(t *testing.T, script string) string {
 }
 
 func TestNotifySendBackendOldVersionNoActions(t *testing.T) {
+	testutil.Isolate(t)
 	writeFakeNotifySend(t, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'notify-send 0.7.9'; exit 0; fi\necho ok\n")
 	b, err := NewNotifySendBackend(testLogger())
 	if err != nil {
@@ -33,6 +36,7 @@ func TestNotifySendBackendOldVersionNoActions(t *testing.T) {
 }
 
 func TestNotifySendBackendActionParsingAndHostileText(t *testing.T) {
+	testutil.Isolate(t)
 	out := filepath.Join(t.TempDir(), "args.txt")
 	writeFakeNotifySend(t, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'notify-send 0.8.3'; exit 0; fi\nprintf '%s\\n' \"$@\" > "+out+"\necho default\n")
 	b, err := NewNotifySendBackend(testLogger())
@@ -74,6 +78,7 @@ func TestNotifySendBackendActionParsingAndHostileText(t *testing.T) {
 }
 
 func TestNotifySendBackendTimeout(t *testing.T) {
+	testutil.Isolate(t)
 	writeFakeNotifySend(t, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'notify-send 0.8.3'; exit 0; fi\nsleep 5\n")
 	b, err := NewNotifySendBackend(testLogger())
 	if err != nil {

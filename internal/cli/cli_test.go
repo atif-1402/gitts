@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/atif-1402/gitts/internal/testutil"
 )
 
 // run executes gitts with args and returns the exit code plus captured output.
@@ -18,6 +20,7 @@ func run(t *testing.T, args ...string) (code int, out, errOut string) {
 }
 
 func TestVersion(t *testing.T) {
+	testutil.Isolate(t)
 	code, out, errOut := run(t, "version")
 	if code != ExitOK {
 		t.Fatalf("exit = %d, stderr = %q", code, errOut)
@@ -40,6 +43,7 @@ func TestVersion(t *testing.T) {
 }
 
 func TestUnknownCommandIsUsageError(t *testing.T) {
+	testutil.Isolate(t)
 	code, _, errOut := run(t, "frobnicate")
 	if code != ExitUsage {
 		t.Errorf("exit = %d, want %d", code, ExitUsage)
@@ -50,6 +54,7 @@ func TestUnknownCommandIsUsageError(t *testing.T) {
 }
 
 func TestUnknownFlagIsUsageError(t *testing.T) {
+	testutil.Isolate(t)
 	code, _, errOut := run(t, "version", "--bogus")
 	if code != ExitUsage {
 		t.Errorf("exit = %d, want %d", code, ExitUsage)
@@ -60,6 +65,7 @@ func TestUnknownFlagIsUsageError(t *testing.T) {
 }
 
 func TestConfigPathInitCheckRoundTrip(t *testing.T) {
+	testutil.Isolate(t)
 	path := filepath.Join(t.TempDir(), "conf", "config.toml")
 
 	code, out, errOut := run(t, "--config", path, "config", "path")
@@ -103,6 +109,7 @@ func TestConfigPathInitCheckRoundTrip(t *testing.T) {
 }
 
 func TestConfigCheckReportsBadFileWithPositionAndExitOne(t *testing.T) {
+	testutil.Isolate(t)
 	path := filepath.Join(t.TempDir(), "config.toml")
 	content := "[sound]\nvolume = 999\n"
 	if err := writeFile(path, content); err != nil {
@@ -138,6 +145,7 @@ func TestConfigCheckReportsBadFileWithPositionAndExitOne(t *testing.T) {
 }
 
 func TestConfigCheckUnknownKeyHasLineAndColumn(t *testing.T) {
+	testutil.Isolate(t)
 	path := filepath.Join(t.TempDir(), "config.toml")
 	if err := writeFile(path, "# c\n[sound]\nvolme = 10\n"); err != nil {
 		t.Fatal(err)
@@ -155,6 +163,7 @@ func TestConfigCheckUnknownKeyHasLineAndColumn(t *testing.T) {
 }
 
 func TestConfigEditWithoutEditorFails(t *testing.T) {
+	testutil.Isolate(t)
 	t.Setenv("EDITOR", "")
 	path := filepath.Join(t.TempDir(), "config.toml")
 	code, _, errOut := run(t, "--config", path, "config", "edit")
@@ -169,6 +178,7 @@ func TestConfigEditWithoutEditorFails(t *testing.T) {
 // TestGlobalFlagsReachSubcommands makes sure the persistent flags are really
 // global and that -v is the short form of --verbose.
 func TestGlobalFlagsReachSubcommands(t *testing.T) {
+	testutil.Isolate(t)
 	if code, _, _ := run(t, "-v", "version"); code != ExitOK {
 		t.Errorf("-v version exit = %d", code)
 	}
