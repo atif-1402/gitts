@@ -218,23 +218,111 @@ func checkDND(ctx context.Context) doctorCheck {
 }
 
 func checkService() doctorCheck {
-	if _, err := exec.LookPath("systemctl"); err == nil {
-		cmd := exec.Command("systemctl", "--user", "is-active", "gitts.service")
-		out, _ := cmd.CombinedOutput()
+	return checkServiceWith(
+		exec.LookPath,
+		func(name string, args ...string) ([]byte, error) {
+			return exec.Command(name, args...).CombinedOutput()
+		},
+		os.UserHomeDir,
+	)
+}
+
+func checkServiceWith(lookPath func(string) (string, error), run func(string, ...string) ([]byte, error), homeDir func() (string, error)) doctorCheck {
+	if _, err := lookPath("systemctl"); err == nil {
+		out, _ := run("systemctl", "--user", "is-active", "gitts.service")
 		state := strings.TrimSpace(string(out))
+
 		if state == "active" {
-			return doctorCheck{Name: "service", Status: "pass", Detail: "systemd user service: active (gitts.service)"}
+			showOut, _ := run("systemctl", "--user", "show", "gitts.service",
+				"--property=ActiveState,SubState", "--no-pager")
+			props := parseShowProps(string(showOut))
+			detail := "systemd user service: active"
+			if s := props["SubState"]; s != "" {
+				detail = fmt.Sprintf("systemd user service: active (%s)", s)
+			}
+			return doctorCheck{Name: "service", Status: "pass", Detail: detail}
 		}
+
 		if state != "" {
-			return doctorCheck{Name: "service", Status: "warn", Detail: fmt.Sprintf("systemd user service: %s", state), Hint: "Run `gitts install` or `systemctl --user start gitts.service`."}
+			showOut, _ := run("systemctl", "--user", "show", "gitts.service",
+				"--property=ExecStart,ActiveState,SubState,Result,ExecMainStatus,NRestarts", "--no-pager")
+			props := parseShowProps(string(showOut))
+
+			journal := "(unavailable)"
+			jOut, jErr := run("journalctl", "--user", "-u", "gitts.service", "-n", "5", "--no-pager", "-o", "cat")
+			if jErr == nil {
+				lines := strings.Split(strings.TrimRight(string(jOut), "\n"), "\n")
+				filtered := make([]string, 0, len(lines))
+				for _, l := range lines {
+					if strings.TrimSpace(l) != "" {
+						filtered = append(filtered, l)
+					}
+				}
+				if len(filtered) > 0 {
+					journal = strings.Join(filtered, " | ")
+				} else {
+					journal = "(no recent journal lines)"
+				}
+			}
+
+			execStart := props["ExecStart"]
+			activeState := props["ActiveState"]
+			if activeState == "" {
+				activeState = state
+			}
+			subState := props["SubState"]
+			result := props["Result"]
+			exitStatus := props["ExecMainStatus"]
+			nRestarts := props["NRestarts"]
+
+			exitName := exitStatusName(exitStatus)
+			statusDetail := exitStatus
+			if exitName != "" {
+				statusDetail = fmt.Sprintf("%s (%s)", exitStatus, exitName)
+			}
+
+			detail := fmt.Sprintf(
+				"systemd user service: %s; ExecStart=%s; ActiveState=%s; SubState=%s; Result=%s; exit=%s; NRestarts=%s; journal(last 5): %s",
+				state, execStart, activeState, subState, result, statusDetail, nRestarts, journal,
+			)
+			hint := "Run `gitts install` to reinstall the service with the current binary path, then `systemctl --user restart gitts.service`."
+			if exitStatus == "203" {
+				hint = "ExecStart binary is missing or not executable (203/EXEC). Run `gitts install` to reinstall the service with the current binary path, then `systemctl --user restart gitts.service`."
+			}
+			return doctorCheck{Name: "service", Status: "warn", Detail: detail, Hint: hint}
 		}
 	}
-	home, _ := os.UserHomeDir()
+	home, _ := homeDir()
 	p := filepath.Join(home, ".config", "autostart", "gitts.desktop")
 	if _, err := os.Stat(p); err == nil {
 		return doctorCheck{Name: "service", Status: "pass", Detail: "autostart entry present: " + p}
 	}
 	return doctorCheck{Name: "service", Status: "warn", Detail: "no systemd user service or autostart entry detected", Hint: "Run `gitts install` (or add autostart/exec-once manually)."}
+}
+
+func parseShowProps(s string) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func exitStatusName(code string) string {
+	switch strings.TrimSpace(code) {
+	case "203":
+		return "EXEC: ExecStart binary is missing or not executable"
+	default:
+		return ""
+	}
 }
 
 func checkStore(ctx context.Context, dbPath string) []doctorCheck {
