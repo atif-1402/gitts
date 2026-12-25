@@ -30,11 +30,18 @@ func Load(path string) (*Config, error) {
 	if err := toml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	if hasDeprecatedKey(data, "respect_dnd") {
+		cfg.LoadWarnings = append(cfg.LoadWarnings, "sound.respect_dnd is no longer used; remove it (DND is handled by your notification server)")
+	}
 	cfg.Path = path
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return cfg, nil
+}
+
+func hasDeprecatedKey(data []byte, key string) bool {
+	return bytes.Contains(data, []byte(key))
 }
 
 // Issue is one problem found by Check. Line and Column are 1-based; Line is 0
@@ -73,7 +80,19 @@ func Check(path string) ([]Issue, error) {
 			issues = append(issues, semanticIssues(cfg)...)
 		}
 	}
+	issues = filterDeprecatedIssues(issues)
 	return issues, nil
+}
+
+func filterDeprecatedIssues(issues []Issue) []Issue {
+	out := make([]Issue, 0, len(issues))
+	for _, is := range issues {
+		if strings.Contains(is.Message, "respect_dnd") {
+			continue
+		}
+		out = append(out, is)
+	}
+	return out
 }
 
 // semanticIssues maps config validation failures to issues without position.

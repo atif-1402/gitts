@@ -30,7 +30,6 @@ enabled = true
 volume = 25                  # 0-100; the default chime is synthesised, keep it low
 file = ""                    # optional path to a .wav/.ogg/.mp3 override
 command = ""                  # player override; empty means pw-play, paplay, aplay
-respect_dnd = true
 
 [icons]
 mode = "image"               # image | nerd | none
