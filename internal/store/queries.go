@@ -124,6 +124,9 @@ type Filter struct {
 func (f Filter) where() (string, []any) {
 	var conds []string
 	var args []any
+	// Hide snoozed items until snoozed_until passes.
+	conds = append(conds, "(snoozed_until IS NULL OR snoozed_until <= ?)")
+	args = append(args, time.Now().UTC())
 	if f.UnreadOnly {
 		conds = append(conds, "unread = 1")
 	}
@@ -359,6 +362,77 @@ func (s *Store) SetBaseline(ctx context.Context, b Baseline) error {
 		return fmt.Errorf("write baseline for %s: %w", b.Source, err)
 	}
 	return nil
+}
+
+// Snooze hides an item until the given time.
+func (s *Store) Snooze(ctx context.Context, key string, until time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE items SET snoozed_until = ? WHERE key = ?`, until.UTC(), key)
+	if err != nil {
+		return fmt.Errorf("snooze %s: %w", key, err)
+	}
+	return nil
+}
+
+// ClearSnooze makes a snoozed item visible again. It is used after a
+// "Snooze over" notification has been sent so the expiry only fires once.
+func (s *Store) ClearSnooze(ctx context.Context, key string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE items SET snoozed_until = NULL WHERE key = ?`, key)
+	if err != nil {
+		return fmt.Errorf("clear snooze %s: %w", key, err)
+	}
+	return nil
+}
+
+// ExpiredSnoozes returns items whose snooze has elapsed. The caller should
+// notify the user and then ClearSnooze each one so the expiry fires once.
+func (s *Store) ExpiredSnoozes(ctx context.Context, now time.Time) ([]model.Item, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key, source, thread_id, kind, repo, number, title, reason, state,
+	                 actor, web_url, api_url, updated_at, unread, attention
+	          FROM items
+	          WHERE snoozed_until IS NOT NULL AND snoozed_until <= ?
+	          ORDER BY snoozed_until ASC`, now.UTC())
+	if err != nil {
+		return nil, fmt.Errorf("list expired snoozes: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var items []model.Item
+	for rows.Next() {
+		var it model.Item
+		var source, kind string
+		var unread, attention int
+		if err := rows.Scan(&it.Key, &source, &it.ThreadID, &kind, &it.Repo, &it.Number,
+			&it.Title, &it.Reason, &it.State, &it.Actor, &it.WebURL, &it.APIURL,
+			&it.UpdatedAt, &unread, &attention); err != nil {
+			return nil, fmt.Errorf("scan expired snooze: %w", err)
+		}
+		it.Source = model.Source(source)
+		it.Kind = model.Kind(kind)
+		it.Unread = unread != 0
+		it.Attention = attention != 0
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate expired snoozes: %w", err)
+	}
+	return items, nil
+}
+
+// NextSnooze returns the earliest snoozed_until time still in the future
+// relative to now. ok is false when nothing is snoozed.
+func (s *Store) NextSnooze(ctx context.Context, now time.Time) (time.Time, bool, error) {
+	var t sql.NullTime
+	err := s.db.QueryRowContext(ctx, `SELECT snoozed_until FROM items WHERE snoozed_until IS NOT NULL AND snoozed_until > ? ORDER BY snoozed_until ASC LIMIT 1`, now.UTC()).Scan(&t)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return time.Time{}, false, nil
+		}
+		return time.Time{}, false, fmt.Errorf("next snooze: %w", err)
+	}
+	if !t.Valid {
+		return time.Time{}, false, nil
+	}
+	return t.Time, true, nil
 }
 
 // SetAttention marks or clears the attention flag for a key.

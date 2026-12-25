@@ -35,11 +35,14 @@ type Options struct {
 	SocketPath string
 	StateDir   string
 	Log        *slog.Logger
+	// Now is an optional clock for tests. Zero means time.Now.
+	Now func() time.Time
 }
 
 // Daemon is the running gitts service.
 type notifier interface {
 	Notify(ctx context.Context, cfg config.Config, items []model.Item) (notify.Result, error)
+	NotifySnoozeOver(ctx context.Context, cfg config.Config, it model.Item) error
 }
 
 // Daemon is the running gitts notification service.
@@ -64,6 +67,9 @@ type Daemon struct {
 
 	// urlCache avoids re-resolving release URLs.
 	urlCache *ghapi.URLCache
+
+	// nowFn is injectable for tests (snooze expiry). Zero means time.Now.
+	nowFn func() time.Time
 }
 
 // Run loads everything, starts serving, and blocks until ctx is cancelled or
@@ -72,8 +78,67 @@ func Run(ctx context.Context, opts Options) error {
 	if opts.Log == nil {
 		opts.Log = slog.Default()
 	}
-	d := &Daemon{opts: opts, log: opts.Log, urlCache: ghapi.NewURLCache(30 * time.Minute)}
+	d := &Daemon{opts: opts, log: opts.Log, urlCache: ghapi.NewURLCache(30 * time.Minute), nowFn: opts.Now}
 	return d.run(ctx)
+}
+
+func (d *Daemon) clock() time.Time {
+	if d.nowFn != nil {
+		return d.nowFn()
+	}
+	return time.Now()
+}
+
+// sweepSnoozes notifies and clears any snoozes that have expired. It is safe
+// to call repeatedly; ClearSnooze makes each expiry fire once.
+func (d *Daemon) sweepSnoozes(ctx context.Context) {
+	now := d.clock()
+	items, err := d.store.ExpiredSnoozes(ctx, now)
+	if err != nil {
+		d.log.Warn("snooze sweep: list expired", "err", err)
+		return
+	}
+	if len(items) == 0 {
+		return
+	}
+	d.mu.RLock()
+	cfg := d.cfg
+	d.mu.RUnlock()
+	if cfg == nil {
+		cfg = config.Defaults()
+	}
+	for _, it := range items {
+		if d.notifier != nil {
+			if err := d.notifier.NotifySnoozeOver(ctx, *cfg, it); err != nil {
+				d.log.Warn("snooze over notify failed", "key", it.Key, "err", err)
+				// Still clear so a broken backend doesn't spam every sweep.
+			}
+		}
+		if err := d.store.ClearSnooze(ctx, it.Key); err != nil {
+			d.log.Warn("clear expired snooze failed", "key", it.Key, "err", err)
+		} else {
+			d.log.Info("snooze expired", "key", it.Key, "title", it.Title)
+		}
+	}
+}
+
+// nextSnoozeDuration returns the duration until the next snoozed item expires.
+// ok is false when nothing is snoozed.
+func (d *Daemon) nextSnoozeDuration(ctx context.Context) (time.Duration, bool) {
+	now := d.clock()
+	t, ok, err := d.store.NextSnooze(ctx, now)
+	if err != nil {
+		d.log.Warn("next snooze lookup failed", "err", err)
+		return 0, false
+	}
+	if !ok {
+		return 0, false
+	}
+	dur := t.Sub(now)
+	if dur < 0 {
+		dur = 0
+	}
+	return dur, true
 }
 
 func (d *Daemon) run(ctx context.Context) error {
@@ -205,6 +270,36 @@ func (d *Daemon) run(ctx context.Context) error {
 		"notifications", d.dbus != nil,
 	)
 
+	// Re-notify snoozes that expired while the daemon was down, then keep
+	// a precise next-expiry timer armed. The periodic sweep is a safety net
+	// so expiry survives restarts and missed timer wakeups.
+	d.sweepSnoozes(ctx)
+	snoozePeriodic := time.NewTicker(30 * time.Second)
+	defer snoozePeriodic.Stop()
+	snoozeTimer := time.NewTimer(24 * time.Hour)
+	if !snoozeTimer.Stop() {
+		select {
+		case <-snoozeTimer.C:
+		default:
+		}
+	}
+	armSnooze := func() {
+		if !snoozeTimer.Stop() {
+			select {
+			case <-snoozeTimer.C:
+			default:
+			}
+		}
+		dur, ok := d.nextSnoozeDuration(ctx)
+		if !ok {
+			snoozeTimer.Reset(24 * time.Hour)
+			return
+		}
+		snoozeTimer.Reset(dur)
+	}
+	armSnooze()
+	defer snoozeTimer.Stop()
+
 	// First poll immediately, then on the server's interval.
 	d.pollOnce(ctx, "startup")
 	d.pollSources(ctx, sourcePollers, "startup")
@@ -243,6 +338,12 @@ func (d *Daemon) run(ctx context.Context) error {
 			}
 		case <-slowTicker.C:
 			d.pollSources(ctx, sourcePollers, "tick")
+		case <-snoozeTimer.C:
+			d.sweepSnoozes(ctx)
+			armSnooze()
+		case <-snoozePeriodic.C:
+			d.sweepSnoozes(ctx)
+			armSnooze()
 		case <-watchdog.C:
 			_, _ = daemon.SdNotify(false, daemon.SdNotifyWatchdog)
 		}
