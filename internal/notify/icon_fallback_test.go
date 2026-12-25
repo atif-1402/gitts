@@ -9,6 +9,7 @@ import (
 
 	"github.com/atif-1402/gitts/internal/config"
 	"github.com/atif-1402/gitts/internal/model"
+	"github.com/atif-1402/gitts/internal/testutil"
 )
 
 type captureBackend struct{ cards []Card }
@@ -27,6 +28,7 @@ func (c *captureBackend) ReplacingID(string) uint32 { return 0 }
 func (c *captureBackend) Close() error              { return nil }
 
 func TestIconFallbackToMailUnread(t *testing.T) {
+	testutil.Isolate(t)
 	// Use a state dir path that cannot be written (parent is a file).
 	badParent := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(badParent, []byte("x"), 0o644); err != nil {

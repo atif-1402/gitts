@@ -7,9 +7,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/atif-1402/gitts/internal/testutil"
 )
 
 func TestNotifySendBackendReplaceID(t *testing.T) {
+	testutil.Isolate(t)
 	out := filepath.Join(t.TempDir(), "args.txt")
 	writeFakeNotifySend(t, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'notify-send 0.8.3'; exit 0; fi\nprintf '%s\\n' \"$@\" > "+out+"\n")
 	b, err := NewNotifySendBackend(testLogger())
@@ -37,6 +40,7 @@ func TestNotifySendBackendReplaceID(t *testing.T) {
 }
 
 func TestNotifySendBackendReplaceIDSkippedWhenUnsupported(t *testing.T) {
+	testutil.Isolate(t)
 	out := filepath.Join(t.TempDir(), "args.txt")
 	writeFakeNotifySend(t, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'notify-send 0.7.9'; exit 0; fi\nprintf '%s\\n' \"$@\" > "+out+"\n")
 	b, err := NewNotifySendBackend(testLogger())
@@ -56,6 +60,7 @@ func TestNotifySendBackendReplaceIDSkippedWhenUnsupported(t *testing.T) {
 }
 
 func TestNotifySendSemaphoreBound(t *testing.T) {
+	testutil.Isolate(t)
 	// Script blocks until gate file exists.
 	gate := filepath.Join(t.TempDir(), "gate")
 	writeFakeNotifySend(t, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'notify-send 0.8.3'; exit 0; fi\nwhile [ ! -f "+gate+" ]; do sleep 0.05; done\nexit 0\n")

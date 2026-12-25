@@ -6,9 +6,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/atif-1402/gitts/internal/testutil"
 )
 
 func TestCheckServiceWith(t *testing.T) {
+	testutil.Isolate(t)
 	lookSystemctl := func(name string) (string, error) {
 		if name == "systemctl" {
 			return "/usr/bin/systemctl", nil

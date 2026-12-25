@@ -18,6 +18,7 @@ import (
 
 	"github.com/atif-1402/gitts/internal/config"
 	"github.com/atif-1402/gitts/internal/model"
+	"github.com/atif-1402/gitts/internal/testutil"
 )
 
 type fakeNotifServer struct {
@@ -150,6 +151,7 @@ func startFakeServer(t *testing.T, addr string) *fakeNotifServer {
 }
 
 func TestNotifySendsExpectedDBusMessage(t *testing.T) {
+	testutil.Isolate(t)
 	addr, stop := startPrivateBus(t)
 	defer stop()
 	fake := startFakeServer(t, addr)
@@ -248,6 +250,7 @@ func TestNotifySendsExpectedDBusMessage(t *testing.T) {
 }
 
 func TestActionInvokedRoutesToHandler(t *testing.T) {
+	testutil.Isolate(t)
 	addr, stop := startPrivateBus(t)
 	defer stop()
 	fake := startFakeServer(t, addr)
@@ -292,6 +295,7 @@ func TestActionInvokedRoutesToHandler(t *testing.T) {
 }
 
 func TestBurstSummarises(t *testing.T) {
+	testutil.Isolate(t)
 	addr, stop := startPrivateBus(t)
 	defer stop()
 	fake := startFakeServer(t, addr)
@@ -347,6 +351,7 @@ func TestBurstSummarises(t *testing.T) {
 }
 
 func TestFailedDBusFallsBackCleanly(t *testing.T) {
+	testutil.Isolate(t)
 	// Nil client means no notification server: Notify must return an error,
 	// not panic, and must not pretend it sent anything.
 	n := NewNotifier(nil, &Sound{Enabled: false}, t.TempDir(), testLogger())
@@ -367,6 +372,7 @@ func TestFailedDBusFallsBackCleanly(t *testing.T) {
 }
 
 func TestChimeSynthesisesValidWAV(t *testing.T) {
+	testutil.Isolate(t)
 	data, err := Chime(25)
 	if err != nil {
 		t.Fatalf("Chime: %v", err)

@@ -5,9 +5,12 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/atif-1402/gitts/internal/testutil"
 )
 
 func TestDirOnPATH(t *testing.T) {
+	testutil.Isolate(t)
 	dir := "/home/me/.local/bin"
 	if !dirOnPATH(dir, "/usr/bin:/home/me/.local/bin:/bin") {
 		t.Fatal("expected dir to be on PATH")
@@ -18,6 +21,7 @@ func TestDirOnPATH(t *testing.T) {
 }
 
 func TestWarnPATH(t *testing.T) {
+	testutil.Isolate(t)
 	var out bytes.Buffer
 	warnPATH(&out, "/home/me/.local/bin", func(string) string { return "/usr/bin:/bin" })
 	got := out.String()
@@ -35,6 +39,7 @@ func TestWarnPATH(t *testing.T) {
 }
 
 func TestWarnPATHSilentWhenOnPATH(t *testing.T) {
+	testutil.Isolate(t)
 	var out bytes.Buffer
 	warnPATH(&out, "/home/me/.local/bin", func(string) string { return "/usr/bin:/home/me/.local/bin:/bin" })
 	if out.String() != "" {
@@ -43,6 +48,7 @@ func TestWarnPATHSilentWhenOnPATH(t *testing.T) {
 }
 
 func TestCheckPathWith(t *testing.T) {
+	testutil.Isolate(t)
 	t.Run("found on PATH", func(t *testing.T) {
 		got := checkPathWith(func(name string) (string, error) {
 			if name == "gitts" {

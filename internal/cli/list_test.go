@@ -16,6 +16,7 @@ import (
 	"github.com/atif-1402/gitts/internal/model"
 	"github.com/atif-1402/gitts/internal/poller"
 	"github.com/atif-1402/gitts/internal/store"
+	"github.com/atif-1402/gitts/internal/testutil"
 )
 
 // seedStore fills a temp store with a couple of inbox items, the way a poll
@@ -64,6 +65,7 @@ const seedTwo = `[
 ]`
 
 func TestListJSONShowsInbox(t *testing.T) {
+	testutil.Isolate(t)
 	seedStore(t, seedTwo)
 
 	var out, errW strings.Builder
@@ -92,6 +94,7 @@ func TestListJSONShowsInbox(t *testing.T) {
 }
 
 func TestListAllIncludesRead(t *testing.T) {
+	testutil.Isolate(t)
 	seedStore(t, seedTwo)
 
 	var out, errW strings.Builder
@@ -108,6 +111,7 @@ func TestListAllIncludesRead(t *testing.T) {
 }
 
 func TestListFilters(t *testing.T) {
+	testutil.Isolate(t)
 	seedStore(t, seedTwo)
 
 	tests := []struct {
@@ -142,6 +146,7 @@ func TestListFilters(t *testing.T) {
 }
 
 func TestListEmptyStoreIsAValidEmptyList(t *testing.T) {
+	testutil.Isolate(t)
 	t.Setenv("GITTS_DB", filepath.Join(t.TempDir(), "empty.db"))
 
 	var out, errW strings.Builder
@@ -163,6 +168,7 @@ func TestListEmptyStoreIsAValidEmptyList(t *testing.T) {
 }
 
 func TestListUnknownKindIsAUsageError(t *testing.T) {
+	testutil.Isolate(t)
 	seedStore(t, seedTwo)
 
 	var out, errW strings.Builder
@@ -176,6 +182,7 @@ func TestListUnknownKindIsAUsageError(t *testing.T) {
 }
 
 func TestListUnknownSourceIsAUsageError(t *testing.T) {
+	testutil.Isolate(t)
 	seedStore(t, seedTwo)
 
 	var out, errW strings.Builder
@@ -189,6 +196,7 @@ func TestListUnknownSourceIsAUsageError(t *testing.T) {
 }
 
 func TestListPlainHasNoGlyphs(t *testing.T) {
+	testutil.Isolate(t)
 	seedStore(t, seedTwo)
 
 	var out, errW strings.Builder
@@ -211,6 +219,7 @@ func TestListPlainHasNoGlyphs(t *testing.T) {
 // private-use glyph that reaches the terminal must be followed by the
 // configured padding (two by default), and --plain must emit none at all.
 func TestListGlyphIsPadded(t *testing.T) {
+	testutil.Isolate(t)
 	seedStore(t, seedTwo)
 
 	for _, tc := range []struct {
@@ -266,6 +275,7 @@ func paddingConfig(t *testing.T, padding int) string {
 }
 
 func TestCountPrintsOneNumber(t *testing.T) {
+	testutil.Isolate(t)
 	seedStore(t, seedTwo)
 
 	var out, errW strings.Builder
@@ -303,6 +313,7 @@ func TestCountPrintsOneNumber(t *testing.T) {
 // TestRefreshFetchesAndCounts is the M1 acceptance path end to end: refresh
 // hits a (fake) live API, stores the inbox, then count reads it back.
 func TestRefreshFetchesAndCounts(t *testing.T) {
+	testutil.Isolate(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") == "" {
 			t.Error("refresh sent no Authorization header")
