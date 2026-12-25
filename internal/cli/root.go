@@ -11,11 +11,19 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/spf13/cobra"
 
 	"github.com/atif-1402/gitts/internal/config"
+	"github.com/atif-1402/gitts/internal/icons"
+	"github.com/atif-1402/gitts/internal/ipc"
 	"github.com/atif-1402/gitts/internal/logx"
+	"github.com/atif-1402/gitts/internal/store"
+	"github.com/atif-1402/gitts/internal/tui"
 )
 
 // Exit codes (section 8 of the brief).
@@ -152,14 +160,79 @@ dashboard (run "gitts" with no arguments on a terminal).`,
 	return root
 }
 
-// runRoot is `gitts` with no arguments. The TUI lands in milestone M5; until
-// then, be honest about it instead of pretending.
+// runRoot is `gitts` with no arguments. On a terminal it launches the TUI;
+// otherwise it falls back to plain list output.
 func runRoot(app *App) error {
-	// Best effort: these go to stderr and there is nothing useful to do if
-	// the terminal went away.
-	_, _ = fmt.Fprintln(app.Err, "gitts: the TUI arrives in milestone M5.")
-	_, _ = fmt.Fprintln(app.Err, "Try `gitts list`, `gitts count` or `gitts --help`.")
-	return nil
+	if !isTerminal(app.Out) {
+		return runPlainList(app)
+	}
+	return runTUI(app)
+}
+
+func isTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+func runPlainList(app *App) error {
+	// Reuse list command behavior without duplicating its logic.
+	return newListCmd(app).RunE(nil, nil)
+}
+
+func runTUI(app *App) error {
+	start := time.Now()
+	dbPath := configuredStorePath(app)
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := config.Defaults()
+	style := icons.New(cfg.Icons.Mode, cfg.Icons.Padding, cfg.Icons.Mode == "ascii")
+	daemonAlive := ipc.Available(config.SocketPath())
+
+	opts := tui.Options{
+		Store:       st,
+		IconStyle:   style,
+		Now:         time.Now,
+		Start:       start,
+		Timing:      os.Getenv("GITTS_TUI_TIMING") == "1",
+		TimingOut:   app.Err,
+		NoColor:     app.NoColor || os.Getenv("NO_COLOR") != "",
+		Login:       "",
+		DaemonAlive: daemonAlive,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	m := tui.New(opts)
+	p := tea.NewProgram(m, tea.WithContext(ctx))
+
+	var finalModel tea.Model
+	var runErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				// Bubble Tea restores terminal on normal paths; on panic we still
+				// want the panic visible on stderr after restore.
+				_, _ = fmt.Fprintf(app.Err, "gitts tui panic: %v\n", r)
+				panic(r)
+			}
+		}()
+		finalModel, runErr = p.Run()
+	}()
+	if fm, ok := finalModel.(tui.Model); ok && opts.Timing {
+		_, _ = fmt.Fprintf(app.Err, "gitts tui: first_paint=%s\n", fm.FirstPaint())
+	}
+	return runErr
 }
 
 // configPath resolves the config file for this invocation: --config, then
