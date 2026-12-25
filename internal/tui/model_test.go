@@ -1,13 +1,13 @@
 package tui
 
 import (
-	"charm.land/lipgloss/v2"
 	"context"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/exp/teatest/v2"
 
 	"github.com/atif-1402/gitts/internal/icons"

@@ -24,7 +24,7 @@ func (app *App) newTUICmd() *cobra.Command {
 		Short:  "Open the TUI dashboard",
 		Hidden: false,
 		Args:   cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		RunE: func(_ *cobra.Command, _ []string) error {
 			if demo {
 				return runDemoTUI(app, dump, size, theme)
 			}
