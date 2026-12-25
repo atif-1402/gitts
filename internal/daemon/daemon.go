@@ -150,6 +150,9 @@ func (d *Daemon) run(ctx context.Context) error {
 		d.cfgPath = config.File()
 	}
 	cfg := d.loadConfig()
+	for _, w := range cfg.LoadWarnings {
+		d.log.Warn(w)
+	}
 	d.mu.Lock()
 	d.cfg = cfg
 	d.mu.Unlock()
@@ -243,9 +246,7 @@ func (d *Daemon) run(ctx context.Context) error {
 		backend.OnEvent(func(ev notify.Event) { d.handleEvent(context.Background(), ev) })
 	}
 
-	dnd := notify.NewDND()
-	dnd.StartupCheck(ctx, d.log)
-	sound := &notify.Sound{Log: d.log, DND: dnd}
+	sound := &notify.Sound{Log: d.log}
 	n := notify.NewNotifier(backend, sound, d.stateDir(), d.log)
 	d.notifier = n
 

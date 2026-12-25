@@ -111,8 +111,8 @@ the config to hear/see the difference (config is read fresh each run).`,
 			}
 
 			_, _ = fmt.Fprintf(app.Out, "sent %d sample notification(s) (kind=%s)\n", len(items), kind)
-			_, _ = fmt.Fprintf(app.Out, "sound: enabled=%v volume=%d file=%q command=%q respect_dnd=%v\n",
-				cfg.Sound.Enabled, cfg.Sound.Volume, cfg.Sound.File, cfg.Sound.Command, cfg.Sound.RespectDND)
+			_, _ = fmt.Fprintf(app.Out, "sound: enabled=%v volume=%d file=%q command=%q\n",
+				cfg.Sound.Enabled, cfg.Sound.Volume, cfg.Sound.File, cfg.Sound.Command)
 			_, _ = fmt.Fprintf(app.Out, "icon:  mode=%s file=%q\n", cfg.Icons.Mode, cfg.Icons.File)
 			_, _ = fmt.Fprintln(app.Out, "waiting for an action (Open / Mark read / click)... Ctrl-C to stop")
 			_, _ = fmt.Fprintln(app.Out, "tip: change [sound] volume in the config and re-run gitts test to hear the difference")

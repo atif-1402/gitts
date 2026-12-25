@@ -142,7 +142,6 @@ func (n *Notifier) Notify(ctx context.Context, cfg config.Config, items []model.
 		s.Volume = cfg.Sound.Volume
 		s.File = cfg.Sound.File
 		s.Command = cfg.Sound.Command
-		s.RespectDND = cfg.Sound.RespectDND
 		if playErr := s.Play(ctx); playErr != nil {
 			// A missing player is not a daemon error.
 			n.logf().Warn("chime failed", "err", playErr)

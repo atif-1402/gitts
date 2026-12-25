@@ -11,6 +11,8 @@ Fast GitHub notifications for your Linux desktop: a small daemon, CLI, and TUI.
 - Stores state locally in SQLite.
 - Provides CLI commands for listing/refreshing and (in progress) managing notifications.
 
+Notifications respect your desktop's Do Not Disturb because gitts just sends them through your notification server. The chime is played by gitts itself; set `sound.enabled = false` if you don't want it while DND is on.
+
 ## Build
 
 Requires Go (see `go.mod` for the version).

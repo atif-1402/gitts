@@ -26,6 +26,8 @@ type Config struct {
 
 	// Path is where this config was loaded from. It is not part of the file.
 	Path string `toml:"-"`
+	// LoadWarnings are non-fatal issues noticed while loading (e.g. deprecated keys).
+	LoadWarnings []string `toml:"-"`
 }
 
 // GitHubConfig selects the API/web host (github.com or a GitHub Enterprise
@@ -59,11 +61,10 @@ type NotifyConfig struct {
 
 // SoundConfig controls the chime.
 type SoundConfig struct {
-	Enabled    bool   `toml:"enabled"`
-	Volume     int    `toml:"volume"`  // 0-100; the synthesised default chime is deliberately quiet
-	File       string `toml:"file"`    // optional .wav/.ogg/.mp3 override
-	Command    string `toml:"command"` // player override; empty means pw-play, paplay, aplay
-	RespectDND bool   `toml:"respect_dnd"`
+	Enabled bool   `toml:"enabled"`
+	Volume  int    `toml:"volume"`  // 0-100; the synthesised default chime is deliberately quiet
+	File    string `toml:"file"`    // optional .wav/.ogg/.mp3 override
+	Command string `toml:"command"` // player override; empty means pw-play, paplay, aplay
 }
 
 // IconsConfig controls notification and TUI glyphs.
@@ -130,7 +131,7 @@ func Defaults() *Config {
 			PriorityReasons: []string{"review_requested", "mention", "team_mention", "assign", "ci_failed", "changes_requested"},
 			ExtraHints:      map[string]string{},
 		},
-		Sound: SoundConfig{Enabled: true, Volume: 25, Command: "", RespectDND: true},
+		Sound: SoundConfig{Enabled: true, Volume: 25, Command: ""},
 		Icons: IconsConfig{Mode: "image", TUI: "nerd", Padding: icons.DefaultPadding},
 		Filters: FiltersConfig{
 			// Non-nil: the commented default file writes `mute_repos = []`,

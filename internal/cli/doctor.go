@@ -78,7 +78,6 @@ func runDoctor(ctx context.Context, cfg config.Config, dbPath string) []doctorCh
 	checks = append(checks, checkSound(cfg)...)
 	checks = append(checks, checkOpener(cfg)...)
 	checks = append(checks, checkTerminal()...)
-	checks = append(checks, checkDND(ctx))
 	checks = append(checks, checkService())
 	checks = append(checks, checkStore(ctx, dbPath)...)
 	checks = append(checks, checkPath())
@@ -208,14 +207,6 @@ func checkTerminal() []doctorCheck {
 		}
 	}
 	return []doctorCheck{{Name: "terminal", Status: "warn", Detail: "no terminal found for summary 'Open gitts' action", Hint: "Set open.terminal_command or $TERMINAL."}}
-}
-
-func checkDND(ctx context.Context) doctorCheck {
-	st := notify.NewDND().Detect(ctx)
-	if st.Source == "none" {
-		return doctorCheck{Name: "dnd", Status: "warn", Detail: "no DND detector answered; treating DND as off", Hint: "This is okay; DND suppression may not work on this desktop."}
-	}
-	return doctorCheck{Name: "dnd", Status: "pass", Detail: fmt.Sprintf("detector=%s on=%v", st.Source, st.On)}
 }
 
 func checkService() doctorCheck {

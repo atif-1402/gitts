@@ -30,16 +30,14 @@ var players = []string{"pw-play", "paplay", "aplay", "canberra-gtk-play", "ffpla
 // Sound plays the notification chime. The daemon owns one Sound and calls
 // Play once per batch of notifications, never once per card.
 type Sound struct {
-	Enabled    bool
-	Volume     int    // 0-100, maps to the chime's amplitude
-	File       string // .wav/.ogg/.mp3 override; empty means the synthesised chime
-	Command    string // player override; empty means the players list
-	RespectDND bool
+	Enabled bool
+	Volume  int    // 0-100, maps to the chime's amplitude
+	File    string // .wav/.ogg/.mp3 override; empty means the synthesised chime
+	Command string // player override; empty means the players list
 
-	// LookPath, Runner and DND are injectable so tests never play anything.
+	// LookPath and Runner are injectable so tests never play anything.
 	LookPath func(string) (string, error)
 	Runner   func(ctx context.Context, name string, args ...string) error
-	DND      DND
 
 	// TempDir is where a synthesised chime is written; empty means the
 	// system temp dir.
@@ -47,21 +45,10 @@ type Sound struct {
 	Log     *slog.Logger
 }
 
-func (s *Sound) log() *slog.Logger {
-	if s.Log != nil {
-		return s.Log
-	}
-	return slog.Default()
-}
-
 // Play plays one chime and returns when playback has finished (or failed).
-// It is a no-op when sound is disabled or Do Not Disturb is on.
+// It is a no-op when sound is disabled.
 func (s *Sound) Play(ctx context.Context) error {
 	if !s.Enabled {
-		return nil
-	}
-	if s.RespectDND && s.DND.On(ctx) {
-		s.log().Debug("chime skipped: do not disturb is on")
 		return nil
 	}
 
