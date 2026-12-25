@@ -143,6 +143,7 @@ type Item struct {
 	// Attention is set when a watched-source transition fired a notification and
 	// cleared when the user opens the item. Distinct from inbox unread.
 	Attention bool `json:"attention"`
+	Done      bool `json:"done,omitempty"`
 }
 
 // InboxKey builds the dedupe key for an inbox item: the thread plus the

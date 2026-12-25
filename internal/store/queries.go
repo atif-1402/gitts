@@ -113,6 +113,7 @@ func (s *Store) KeySet(ctx context.Context, source model.Source) (map[string]boo
 // Filter narrows a query; the zero value means "everything".
 type Filter struct {
 	UnreadOnly bool
+	DoneOnly   bool
 	Source     model.Source
 	Kinds      []model.Kind
 	Repo       string
@@ -165,7 +166,7 @@ func placeholders(n int) string {
 func (s *Store) ListItems(ctx context.Context, f Filter) ([]model.Item, error) {
 	where, args := f.where()
 	query := `SELECT key, source, thread_id, kind, repo, number, title, reason, state,
-	                 actor, web_url, api_url, updated_at, unread, attention
+	                 actor, web_url, api_url, updated_at, unread, attention, done
 	          FROM items` + where + ` ORDER BY updated_at DESC`
 	if f.Limit > 0 {
 		query += " LIMIT ?"
@@ -182,16 +183,17 @@ func (s *Store) ListItems(ctx context.Context, f Filter) ([]model.Item, error) {
 	for rows.Next() {
 		var it model.Item
 		var source, kind string
-		var unread, attention int
+		var unread, attention, done int
 		if err := rows.Scan(&it.Key, &source, &it.ThreadID, &kind, &it.Repo, &it.Number,
 			&it.Title, &it.Reason, &it.State, &it.Actor, &it.WebURL, &it.APIURL,
-			&it.UpdatedAt, &unread, &attention); err != nil {
+			&it.UpdatedAt, &unread, &attention, &done); err != nil {
 			return nil, fmt.Errorf("scan item: %w", err)
 		}
 		it.Source = model.Source(source)
 		it.Kind = model.Kind(kind)
 		it.Unread = unread != 0
 		it.Attention = attention != 0
+		it.Done = done != 0
 		items = append(items, it)
 	}
 	if err := rows.Err(); err != nil {
@@ -241,12 +243,13 @@ func (s *Store) GetItem(ctx context.Context, key string) (model.Item, error) {
 		webURL       sql.NullString
 		apiURL       sql.NullString
 	)
+	var done int
 	err := s.db.QueryRowContext(ctx, `SELECT
 		key, source, thread_id, kind, repo, number, title, reason, state, actor,
-		web_url, api_url, updated_at, unread, attention
+		web_url, api_url, updated_at, unread, attention, done
 		FROM items WHERE key = ?`, key).Scan(
 		&it.Key, &source, &threadID, &kind, &it.Repo, &number, &it.Title, &reason, &state, &actor,
-		&webURL, &apiURL, &it.UpdatedAt, &unread, &attention,
+		&webURL, &apiURL, &it.UpdatedAt, &unread, &attention, &done,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -265,6 +268,7 @@ func (s *Store) GetItem(ctx context.Context, key string) (model.Item, error) {
 	it.APIURL = apiURL.String
 	it.Unread = unread != 0
 	it.Attention = attention != 0
+	it.Done = done != 0
 	return it, nil
 }
 
@@ -387,7 +391,7 @@ func (s *Store) ClearSnooze(ctx context.Context, key string) error {
 // notify the user and then ClearSnooze each one so the expiry fires once.
 func (s *Store) ExpiredSnoozes(ctx context.Context, now time.Time) ([]model.Item, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT key, source, thread_id, kind, repo, number, title, reason, state,
-	                 actor, web_url, api_url, updated_at, unread, attention
+	                 actor, web_url, api_url, updated_at, unread, attention, done
 	          FROM items
 	          WHERE snoozed_until IS NOT NULL AND snoozed_until <= ?
 	          ORDER BY snoozed_until ASC`, now.UTC())
@@ -400,16 +404,17 @@ func (s *Store) ExpiredSnoozes(ctx context.Context, now time.Time) ([]model.Item
 	for rows.Next() {
 		var it model.Item
 		var source, kind string
-		var unread, attention int
+		var unread, attention, done int
 		if err := rows.Scan(&it.Key, &source, &it.ThreadID, &kind, &it.Repo, &it.Number,
 			&it.Title, &it.Reason, &it.State, &it.Actor, &it.WebURL, &it.APIURL,
-			&it.UpdatedAt, &unread, &attention); err != nil {
+			&it.UpdatedAt, &unread, &attention, &done); err != nil {
 			return nil, fmt.Errorf("scan expired snooze: %w", err)
 		}
 		it.Source = model.Source(source)
 		it.Kind = model.Kind(kind)
 		it.Unread = unread != 0
 		it.Attention = attention != 0
+		it.Done = done != 0
 		items = append(items, it)
 	}
 	if err := rows.Err(); err != nil {

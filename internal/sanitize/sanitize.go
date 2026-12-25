@@ -50,6 +50,9 @@ func Strip(s string) string {
 				out.WriteRune(r)
 			}
 			i += size
+		case isZeroWidth(r):
+			// Zero-width / bidi format chars: remove (do not replace with space).
+			i += size
 		default:
 			out.WriteRune(r)
 			i += size
@@ -63,6 +66,21 @@ func Strip(s string) string {
 // and anything else that must not break a row or a notification body.
 func Line(s string) string {
 	return strings.Join(strings.Fields(Strip(s)), " ")
+}
+
+func isZeroWidth(r rune) bool {
+	switch {
+	case r == '\u200b' || r == '\u200c' || r == '\u200d' || r == '\u2060' || r == rune(0xFEFF):
+		return true
+	case r >= '\u200e' && r <= '\u200f': // LRM, RLM
+		return true
+	case r >= '\u202a' && r <= '\u202e': // bidi overrides
+		return true
+	case r >= '\u2066' && r <= '\u2069': // bidi isolates
+		return true
+	default:
+		return false
+	}
 }
 
 // EscapeMarkup escapes the characters freedesktop notification servers parse

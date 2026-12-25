@@ -47,6 +47,13 @@ func TestStripRemovesInjection(t *testing.T) {
 		{"unterminated osc", "a\x1b]52;c;cm91dGU", "a"},
 		{"unicode kept", "héllo — ünïcode ✓", "héllo — ünïcode ✓"},
 		{"emoji kept", "party 🎉 time", "party 🎉 time"},
+		{"zero-width space removed", "a\u200bb", "ab"},
+		{"zwnj removed", "a\u200cb", "ab"},
+		{"zwj removed", "a\u200db", "ab"},
+		{"word joiner removed", "a\u2060b", "ab"},
+		{"bidi marks removed", "a\u200e\u200fb", "ab"},
+		{"bidi overrides removed", "a\u202a\u202eb", "ab"},
+		{"bom removed", "a\xef\xbb\xbfb", "ab"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -74,6 +81,7 @@ func TestLineCollapsesWhitespace(t *testing.T) {
 		{"  a   b  ", "a b"},
 		{"a\nb\tc", "a b c"},
 		{"\x1b[31mred\x1b[0m\n\nnext", "red next"},
+		{"zero-width\u200b characters", "zero-width characters"},
 		{"", ""},
 	}
 	for _, tt := range tests {

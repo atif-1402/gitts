@@ -10,7 +10,7 @@ BIN     ?= bin/gitts
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X github.com/atif-1402/gitts/internal/cli.Version=$(VERSION)
 
-.PHONY: build test race vet fmt fmt-check lint run install clean
+.PHONY: build test race vet fmt fmt-check lint run install clean ci
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/gitts
@@ -31,6 +31,14 @@ fmt-check:
 	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
 
 lint:
+	golangci-lint run ./...
+
+# ci runs the same checks as .github/workflows/ci.yml (build-test job).
+# Keep in sync with CI. Requires golangci-lint v2.16.0.
+ci: fmt-check vet
+	CGO_ENABLED=0 $(GO) build -trimpath -o /tmp/gitts ./cmd/gitts
+	$(GO) test -race -count=1 ./...
+	@echo "golangci-lint version (want v2.16.0):"; golangci-lint version || true
 	golangci-lint run ./...
 
 run: build
