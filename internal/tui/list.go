@@ -48,9 +48,9 @@ type headerSeg struct {
 func (m Model) renderHeader(w int) string {
 	left := "gitts"
 	if m.opts.Login != "" {
-		left += " · @" + sanitizeLine(m.opts.Login)
+		left += " - @" + sanitizeLine(m.opts.Login)
 	}
-	dot := "●"
+	dot := "*"
 	daemon := "daemon running"
 	if !m.opts.DaemonAlive {
 		daemon = "daemon not running"
@@ -154,9 +154,9 @@ func (m Model) renderHeaderSegments(segs []headerSeg) string {
 			if m.theme.NoColor {
 				parts = append(parts, text)
 			} else if m.opts.DaemonAlive {
-				parts = append(parts, m.theme.OK.Render("●")+" "+strings.TrimPrefix(text, "● "))
+				parts = append(parts, m.theme.OK.Render("*")+" "+strings.TrimPrefix(text, "* "))
 			} else {
-				parts = append(parts, m.theme.Bad.Render("●")+" "+strings.TrimPrefix(text, "● "))
+				parts = append(parts, m.theme.Bad.Render("*")+" "+strings.TrimPrefix(text, "* "))
 			}
 			continue
 		}
@@ -358,7 +358,7 @@ func (m Model) renderBodyLayout(w, h int) string {
 }
 
 func (m Model) renderListPanel(w, h int, focused bool) string {
-	title := fmt.Sprintf("%s · %d", m.active.String(), m.tabs[m.active].count)
+	title := fmt.Sprintf("%s - %d", m.active.String(), m.tabs[m.active].count)
 	innerW := w - 4 // borders + padding
 	if innerW < 10 {
 		innerW = 10
@@ -596,7 +596,7 @@ func (m Model) renderItemComfortable(it model.Item, selected bool, w int) []stri
 	}
 	// CI/review placeholders (store data only; fields may not exist yet)
 	_ = it
-	line2 := "  " + strings.Join(meta, " · ")
+	line2 := "  " + strings.Join(meta, " - ")
 	line1 = truncateDisplay(line1, w)
 	line2 = truncateDisplay(line2, w)
 	line1 = padRight(line1, w)
@@ -669,7 +669,7 @@ func (m Model) colorizeMetaLine(it model.Item, w int) string {
 	if it.Actor != "" {
 		segs = append(segs, m.theme.Dim.Render("@"+sanitizeLine(it.Actor)))
 	}
-	line := strings.Join(segs, m.theme.Dim.Render(" · "))
+	line := strings.Join(segs, m.theme.Dim.Render(" - "))
 	return padRight(truncateDisplay(line, w), w)
 }
 
@@ -1229,7 +1229,7 @@ func truncateDisplay(s string, w int) string {
 		return s
 	}
 	if w <= 1 {
-		return "…"
+		return "~"
 	}
 	var b strings.Builder
 	cur := 0
@@ -1242,7 +1242,7 @@ func truncateDisplay(s string, w int) string {
 		b.WriteRune(r)
 		cur += rw
 	}
-	return b.String() + "…"
+	return b.String() + "~"
 }
 
 // truncWord truncates at a word boundary when possible (no mid-word cuts).
@@ -1255,7 +1255,7 @@ func truncWord(s string, w int) string {
 		return s
 	}
 	if w <= 1 {
-		return "…"
+		return "~"
 	}
 	// Try to cut at last space that fits.
 	target := w - 1 // leave room for ellipsis
@@ -1274,10 +1274,10 @@ func truncWord(s string, w int) string {
 		}
 	}
 	if best != "" {
-		return best + "…"
+		return best + "~"
 	}
 	// No space found; hard cut only as absolute fallback.
-	return b.String() + "…"
+	return b.String() + "~"
 }
 
 func truncPad(s string, w int) string {

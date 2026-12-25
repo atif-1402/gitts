@@ -97,6 +97,8 @@ func (s Style) WrapMark() string {
 	switch s.mode {
 	case ModeASCII:
 		return "\\"
+	case ModeUnicode:
+		return ">"
 	default:
 		return "↪"
 	}
@@ -209,21 +211,21 @@ func asciiTag(k model.Kind) string {
 }
 
 // unicodeSymbol is the icons.tui = "unicode" set: symbols that exist in an
-// ordinary font, never in the private use area, and never emoji (emoji are
-// two cells wide and would break the fixed-width lead).
+// ordinary font, never in the private use area, never emoji, and never
+// East Asian ambiguous-width (terminals disagree on 1 vs 2 cells).
 func unicodeSymbol(k model.Kind) string {
 	switch k {
 	case model.KindPullRequest:
-		return "→"
+		return ">"
 	case model.KindIssue:
-		return "○"
+		return "o"
 	case model.KindDiscussion:
-		return "◇"
+		return "~"
 	case model.KindRelease:
-		return "▲"
+		return "^"
 	case model.KindCommit:
-		return "◆"
+		return "+"
 	default:
-		return "•"
+		return "-"
 	}
 }
