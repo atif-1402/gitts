@@ -11,150 +11,202 @@ import (
 	"time"
 )
 
+// DNDState is the normalized DND outcome.
+const (
+	DNDStateOn      = "on"
+	DNDStateOff     = "off"
+	DNDStateUnknown = "unknown"
+)
+
 // DNDStatus reports how Do Not Disturb was determined.
 type DNDStatus struct {
-	On      bool
-	Source  string // detector name, or "none"
-	Warning string // non-empty when no working detection path was found
+	On         bool           `json:"on"`
+	State      string         `json:"state"`  // on | off | unknown
+	Source     string         `json:"source"` // detector name, or "none"
+	Reason     string         `json:"reason,omitempty"`
+	Skipped    []DetectorSkip `json:"skipped,omitempty"`
+	Warning    string         `json:"warning,omitempty"` // set when state is unknown
+	ServerName string         `json:"server_name,omitempty"`
+}
+
+// DetectorSkip records why a detector was not consulted.
+type DetectorSkip struct {
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
 }
 
 // Detector is one DND detection strategy.
 type Detector struct {
 	Name string
-	Fn   func(context.Context) (bool, bool) // (on, ok)
+	// Check reports applicability and (if applicable) the DND answer.
+	// applicable=false means the detector must not be consulted for this
+	// environment. answered=false with applicable=true means it was
+	// applicable but errored (so other applicable detectors may be tried).
+	Check func(context.Context) (r DetectorResult)
+}
+
+// DetectorResult is the outcome of a detector check.
+type DetectorResult struct {
+	Applicable bool
+	Answered   bool
+	On         bool
+	Reason     string
 }
 
 // DND asks the desktop whether Do Not Disturb is on.
 //
-// Detection is a pluggable list (first definitive answer wins). Each detector
-// has its own timeout. If none works, DND is treated as off and Warning
-// explains why; the daemon logs that warning once at startup.
+// Detection is selected by notification server name and desktop environment,
+// not by a blind first-match order. A detector that is not applicable is
+// skipped (never consulted). An applicable detector that errors may fall
+// through only to other applicable detectors. If no applicable detector
+// answers, state is unknown and behaviour treats DND as off.
 type DND struct {
+	ServerName string // from GetServerInformation; empty when unknown
+	Desktop    string // XDG_CURRENT_DESKTOP override (tests); empty reads env
+
+	// Detectors overrides the built-in selection (tests).
 	Detectors []Detector
-	// Legacy fields kept for tests/compat.
+
+	// Injectable hooks (tests / legacy).
 	LookPath  func(string) (string, error)
 	Run       func(ctx context.Context, name string, args ...string) ([]byte, error)
 	ReadFile  func(string) ([]byte, error)
+	Stat      func(string) (os.FileInfo, error)
 	QuietPath string
 	Timeout   time.Duration
 }
 
-// NewDND builds the default detector list. Omarchy/Quickshell is one optional
-// detector among many; nothing assumes it is present.
-func NewDND() DND {
-	look := exec.LookPath
-	run := runCommand
-	read := os.ReadFile
-	timeout := 2 * time.Second
-	d := DND{LookPath: look, Run: run, ReadFile: read, Timeout: timeout}
-	d.Detectors = []Detector{
-		{Name: "freedesktop-inhibited", Fn: func(ctx context.Context) (bool, bool) { return detectFreedesktopInhibited(ctx, look, run, timeout) }},
-		{Name: "mako", Fn: func(ctx context.Context) (bool, bool) { return detectMako(ctx, look, run, timeout) }},
-		{Name: "dunst", Fn: func(ctx context.Context) (bool, bool) { return detectDunst(ctx, look, run, timeout) }},
-		{Name: "swaync", Fn: func(ctx context.Context) (bool, bool) { return detectSwayNC(ctx, look, run, timeout) }},
-		{Name: "gnome", Fn: func(ctx context.Context) (bool, bool) { return detectGNOME(ctx, look, run, timeout) }},
-		{Name: "omarchy-quickshell", Fn: func(ctx context.Context) (bool, bool) { return d.detectOmarchy(ctx) }},
+// NewDND builds the default DND detector for the given notification server
+// name (from GetServerInformation). An empty server name means unknown.
+func NewDND(serverName string) DND {
+	return DND{
+		ServerName: serverName,
+		LookPath:   exec.LookPath,
+		Run:        runCommand,
+		ReadFile:   os.ReadFile,
+		Stat:       os.Stat,
+		Timeout:    2 * time.Second,
 	}
-	return d
 }
 
-// On reports whether Do Not Disturb is on right now.
+// On reports whether Do Not Disturb is on right now. Unknown is treated as off.
 func (d DND) On(ctx context.Context) bool { return d.Detect(ctx).On }
 
-// Detect determines DND state and reports which detector answered.
+// Detect determines DND state and reports the full decision.
 func (d DND) Detect(ctx context.Context) DNDStatus {
-	dets := d.Detectors
-	if len(dets) == 0 {
-		// Back-compat: build from legacy fields.
-		d2 := d
-		d2.Detectors = nil
-		legacy := NewDND()
-		legacy.LookPath = d.LookPath
-		legacy.Run = d.Run
-		legacy.ReadFile = d.ReadFile
-		legacy.QuietPath = d.QuietPath
-		if d.Timeout > 0 {
-			legacy.Timeout = d.Timeout
-		}
-		// rebuild with injected funcs
-		look := legacy.LookPath
-		if look == nil {
-			look = exec.LookPath
-		}
-		run := legacy.Run
-		if run == nil {
-			run = runCommand
-		}
-		read := legacy.ReadFile
-		if read == nil {
-			read = os.ReadFile
-		}
-		timeout := legacy.Timeout
-		if timeout <= 0 {
-			timeout = 2 * time.Second
-		}
-		legacy.Detectors = []Detector{
-			{Name: "omarchy-quickshell", Fn: func(ctx context.Context) (bool, bool) {
-				return (&DND{LookPath: look, Run: run, ReadFile: read, QuietPath: d2.QuietPath, Timeout: timeout}).detectOmarchy(ctx)
-			}},
-		}
-		dets = legacy.Detectors
-	}
+	dets := d.detectors()
+	st := DNDStatus{ServerName: d.serverName(), Source: "none", State: DNDStateUnknown}
+
+	anyApplicable := false
 	for _, det := range dets {
-		if det.Fn == nil {
+		if det.Check == nil {
 			continue
 		}
-		on, ok := det.Fn(ctx)
-		if ok {
-			return DNDStatus{On: on, Source: det.Name}
+		r := det.Check(ctx)
+		if !r.Applicable {
+			st.Skipped = append(st.Skipped, DetectorSkip{Name: det.Name, Reason: r.Reason})
+			continue
 		}
+		anyApplicable = true
+		if r.Answered {
+			state := DNDStateOff
+			if r.On {
+				state = DNDStateOn
+			}
+			st.On = r.On
+			st.State = state
+			st.Source = det.Name
+			st.Reason = r.Reason
+			st.Warning = ""
+			return st
+		}
+		// Applicable but errored: record and fall through to other applicable detectors.
+		st.Skipped = append(st.Skipped, DetectorSkip{Name: det.Name, Reason: r.Reason})
 	}
-	return DNDStatus{On: false, Source: "none", Warning: "DND detection unavailable (no detector answered); treating DND as off"}
+
+	st.On = false
+	st.State = DNDStateUnknown
+	st.Source = "none"
+	if anyApplicable {
+		st.Warning = "DND detectors were applicable but none answered; treating DND as off"
+		st.Reason = st.Warning
+	} else {
+		st.Warning = "no applicable DND detector for this desktop/server; treating DND as off"
+		st.Reason = st.Warning
+	}
+	return st
 }
 
-func (d DND) detectOmarchy(ctx context.Context) (bool, bool) {
-	look := d.LookPath
-	if look == nil {
-		look = exec.LookPath
+func (d DND) detectors() []Detector {
+	if len(d.Detectors) > 0 {
+		return d.Detectors
 	}
-	run := d.Run
-	if run == nil {
-		run = runCommand
+	// Legacy compatibility: old callers set LookPath/Run/ReadFile/QuietPath
+	// without ServerName or Detectors. Preserve the old omarchy/quickshell
+	// behavior for that case.
+	if d.ServerName == "" && d.Desktop == "" && (d.LookPath != nil || d.Run != nil || d.ReadFile != nil || d.QuietPath != "") {
+		return []Detector{{Name: "omarchy-quickshell", Check: d.checkOmarchy}}
 	}
-	read := d.ReadFile
-	if read == nil {
-		read = os.ReadFile
+	return []Detector{
+		{Name: "freedesktop-inhibited", Check: d.checkFreedesktopInhibited},
+		{Name: "quickshell", Check: d.checkOmarchy},
+		{Name: "mako", Check: d.checkMako},
+		{Name: "dunst", Check: d.checkDunst},
+		{Name: "swaync", Check: d.checkSwayNC},
+		{Name: "gnome", Check: d.checkGNOME},
 	}
-	timeout := d.Timeout
-	if timeout <= 0 {
-		timeout = 2 * time.Second
-	}
+}
 
-	if _, err := look("omarchy-shell"); err == nil {
-		cctx, cancel := context.WithTimeout(ctx, timeout)
-		out, err := run(cctx, "omarchy-shell", "notifications", "isDnd")
-		cancel()
-		if err == nil {
-			switch strings.TrimSpace(string(out)) {
-			case "on":
-				return true, true
-			case "off":
-				return false, true
-			}
+func (d DND) serverName() string { return strings.TrimSpace(d.ServerName) }
+func (d DND) desktop() string {
+	if d.Desktop != "" {
+		return d.Desktop
+	}
+	return os.Getenv("XDG_CURRENT_DESKTOP")
+}
+func (d DND) timeout() time.Duration {
+	if d.Timeout > 0 {
+		return d.Timeout
+	}
+	return 2 * time.Second
+}
+func (d DND) look() LookPathFunc {
+	if d.LookPath != nil {
+		return d.LookPath
+	}
+	return exec.LookPath
+}
+func (d DND) run() RunFunc {
+	if d.Run != nil {
+		return d.Run
+	}
+	return runCommand
+}
+func (d DND) read() func(string) ([]byte, error) {
+	if d.ReadFile != nil {
+		return d.ReadFile
+	}
+	return os.ReadFile
+}
+func (d DND) stat() func(string) (os.FileInfo, error) {
+	if d.Stat != nil {
+		return d.Stat
+	}
+	return os.Stat
+}
+
+func (d DND) hasDesktop(token string) bool {
+	token = strings.ToLower(strings.TrimSpace(token))
+	for _, part := range strings.Split(d.desktop(), ":") {
+		if strings.ToLower(strings.TrimSpace(part)) == token {
+			return true
 		}
 	}
-	// Fallback: Quickshell/Omarchy notification state file.
-	b, err := read(d.quietPath())
-	if err != nil {
-		return false, false
-	}
-	var state struct {
-		DND bool `json:"dnd"`
-	}
-	if err := json.Unmarshal(b, &state); err != nil {
-		return false, false
-	}
-	return state.DND, true
+	return false
+}
+
+func (d DND) serverContains(token string) bool {
+	return strings.Contains(strings.ToLower(d.serverName()), strings.ToLower(token))
 }
 
 func (d DND) quietPath() string {
@@ -172,103 +224,206 @@ func (d DND) quietPath() string {
 	return filepath.Join(stateHome, "omarchy", "notifications", "quiet.json")
 }
 
-func detectFreedesktopInhibited(ctx context.Context, look LookPathFunc, run RunFunc, timeout time.Duration) (bool, bool) {
-	// org.freedesktop.Notifications.Inhibited (spec 1.3+). Best effort.
-	if _, err := look("gdbus"); err != nil {
-		return false, false
+func (d DND) quietPathExists() bool {
+	_, err := d.stat()(d.quietPath())
+	return err == nil
+}
+
+func (d DND) omarchyShellExists() bool {
+	_, err := d.look()("omarchy-shell")
+	return err == nil
+}
+
+func (d DND) checkOmarchy(ctx context.Context) DetectorResult {
+	serverQuick := d.serverContains("quickshell")
+	shell := d.omarchyShellExists()
+	quiet := d.quietPathExists()
+	applicable := serverQuick || shell || quiet
+	if !applicable {
+		return DetectorResult{Reason: "not quickshell/Omarchy (server name does not contain \"quickshell\", no omarchy-shell command, no quiet.json)"}
 	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	out, err := run(cctx, "gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.DBus.Properties.Get", "org.freedesktop.Notifications", "Inhibited")
+	why := []string{}
+	if serverQuick {
+		why = append(why, "server contains \"quickshell\"")
+	}
+	if shell {
+		why = append(why, "omarchy-shell found")
+	}
+	if quiet {
+		why = append(why, "quiet.json exists")
+	}
+	appReason := "applicable: " + strings.Join(why, ", ")
+
+	// Prefer the live omarchy-shell query when available.
+	if shell {
+		cctx, cancel := context.WithTimeout(ctx, d.timeout())
+		out, err := d.run()(cctx, "omarchy-shell", "notifications", "isDnd")
+		cancel()
+		if err == nil {
+			switch strings.TrimSpace(string(out)) {
+			case "on":
+				return DetectorResult{Applicable: true, Answered: true, On: true, Reason: appReason + "; omarchy-shell reports on"}
+			case "off":
+				return DetectorResult{Applicable: true, Answered: true, On: false, Reason: appReason + "; omarchy-shell reports off"}
+			}
+			// Unexpected output falls through to quiet.json when available.
+		} else {
+			// Command errored; fall through to quiet.json if present.
+			if !quiet {
+				return DetectorResult{Applicable: true, Answered: false, Reason: appReason + "; omarchy-shell query failed: " + err.Error()}
+			}
+		}
+	}
+
+	// Fallback: Omarchy/quickshell notification state file.
+	b, err := d.read()(d.quietPath())
+	if err != nil {
+		return DetectorResult{Applicable: true, Answered: false, Reason: appReason + "; quiet.json unreadable: " + err.Error()}
+	}
+	var state struct {
+		DND bool `json:"dnd"`
+	}
+	if err := json.Unmarshal(b, &state); err != nil {
+		return DetectorResult{Applicable: true, Answered: false, Reason: appReason + "; quiet.json invalid: " + err.Error()}
+	}
+	return DetectorResult{Applicable: true, Answered: true, On: state.DND, Reason: appReason + "; quiet.json dnd=" + boolStr(state.DND)}
+}
+
+func boolStr(v bool) string {
+	if v {
+		return "true"
+	}
+	return "false"
+}
+
+func (d DND) checkFreedesktopInhibited(ctx context.Context) DetectorResult {
+	// Probe for the property; only applicable when the server actually exposes it.
+	if _, err := d.look()("gdbus"); err != nil {
+		return DetectorResult{Reason: "gdbus not available to probe Inhibited property"}
+	}
+	cctx, cancel := context.WithTimeout(ctx, d.timeout())
+	out, err := d.run()(cctx, "gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.DBus.Properties.Get", "org.freedesktop.Notifications", "Inhibited")
 	cancel()
 	if err != nil {
-		return false, false
+		// Property/method not exposed or call failed => not applicable / cannot probe.
+		return DetectorResult{Reason: "Inhibited property not exposed or probe failed: " + err.Error()}
 	}
 	s := strings.ToLower(string(out))
 	if strings.Contains(s, "true") {
-		return true, true
+		return DetectorResult{Applicable: true, Answered: true, On: true, Reason: "org.freedesktop.Notifications.Inhibited=true"}
 	}
 	if strings.Contains(s, "false") {
-		return false, true
+		return DetectorResult{Applicable: true, Answered: true, On: false, Reason: "org.freedesktop.Notifications.Inhibited=false"}
 	}
-	return false, false
+	return DetectorResult{Applicable: true, Answered: false, Reason: "Inhibited property returned unexpected value: " + strings.TrimSpace(string(out))}
 }
 
-func detectMako(ctx context.Context, look LookPathFunc, run RunFunc, timeout time.Duration) (bool, bool) {
-	if _, err := look("makoctl"); err != nil {
-		return false, false
+func (d DND) checkMako(ctx context.Context) DetectorResult {
+	if !d.serverContains("mako") {
+		return DetectorResult{Reason: "server is not mako"}
 	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	out, err := run(cctx, "makoctl", "mode")
+	if _, err := d.look()("makoctl"); err != nil {
+		return DetectorResult{Applicable: true, Answered: false, Reason: "server is mako but makoctl not found"}
+	}
+	cctx, cancel := context.WithTimeout(ctx, d.timeout())
+	out, err := d.run()(cctx, "makoctl", "mode")
 	cancel()
 	if err != nil {
-		return false, false
+		return DetectorResult{Applicable: true, Answered: false, Reason: "makoctl mode failed: " + err.Error()}
 	}
-	// mode output lists active modes; "do-not-disturb" (or dnd) indicates DND.
 	for _, line := range strings.Split(strings.ToLower(string(out)), "\n") {
 		f := strings.TrimSpace(line)
 		if f == "do-not-disturb" || f == "dnd" {
-			return true, true
+			return DetectorResult{Applicable: true, Answered: true, On: true, Reason: "server is mako; makoctl mode reports dnd"}
 		}
 	}
-	// If makoctl responded, absence of the mode means not DND.
-	return false, true
+	return DetectorResult{Applicable: true, Answered: true, On: false, Reason: "server is mako; makoctl mode has no dnd mode"}
 }
 
-func detectDunst(ctx context.Context, look LookPathFunc, run RunFunc, timeout time.Duration) (bool, bool) {
-	if _, err := look("dunstctl"); err != nil {
-		return false, false
+func (d DND) checkDunst(ctx context.Context) DetectorResult {
+	if !d.serverContains("dunst") {
+		return DetectorResult{Reason: "server is not dunst"}
 	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	out, err := run(cctx, "dunstctl", "is-paused")
+	if _, err := d.look()("dunstctl"); err != nil {
+		return DetectorResult{Applicable: true, Answered: false, Reason: "server is dunst but dunstctl not found"}
+	}
+	cctx, cancel := context.WithTimeout(ctx, d.timeout())
+	out, err := d.run()(cctx, "dunstctl", "is-paused")
 	cancel()
 	if err != nil {
-		return false, false
+		return DetectorResult{Applicable: true, Answered: false, Reason: "dunstctl is-paused failed: " + err.Error()}
 	}
 	switch strings.TrimSpace(strings.ToLower(string(out))) {
 	case "true":
-		return true, true
+		return DetectorResult{Applicable: true, Answered: true, On: true, Reason: "server is dunst; dunstctl is-paused=true"}
 	case "false":
-		return false, true
+		return DetectorResult{Applicable: true, Answered: true, On: false, Reason: "server is dunst; dunstctl is-paused=false"}
+	default:
+		return DetectorResult{Applicable: true, Answered: false, Reason: "dunstctl is-paused returned unexpected output: " + strings.TrimSpace(string(out))}
 	}
-	return false, false
 }
 
-func detectSwayNC(ctx context.Context, look LookPathFunc, run RunFunc, timeout time.Duration) (bool, bool) {
-	if _, err := look("swaync-client"); err != nil {
-		return false, false
+func (d DND) checkSwayNC(ctx context.Context) DetectorResult {
+	name := strings.ToLower(d.serverName())
+	isSwayNC := strings.Contains(name, "swaync") || strings.Contains(name, "swaynotificationcenter")
+	if !isSwayNC {
+		return DetectorResult{Reason: "server is not swaync/SwayNotificationCenter"}
 	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	out, err := run(cctx, "swaync-client", "-D")
+	if _, err := d.look()("swaync-client"); err != nil {
+		return DetectorResult{Applicable: true, Answered: false, Reason: "server is swaync but swaync-client not found"}
+	}
+	cctx, cancel := context.WithTimeout(ctx, d.timeout())
+	out, err := d.run()(cctx, "swaync-client", "-D")
 	cancel()
 	if err != nil {
-		return false, false
+		return DetectorResult{Applicable: true, Answered: false, Reason: "swaync-client -D failed: " + err.Error()}
 	}
 	switch strings.TrimSpace(strings.ToLower(string(out))) {
 	case "true":
-		return true, true
+		return DetectorResult{Applicable: true, Answered: true, On: true, Reason: "server is swaync; swaync-client -D=true"}
 	case "false":
-		return false, true
+		return DetectorResult{Applicable: true, Answered: true, On: false, Reason: "server is swaync; swaync-client -D=false"}
+	default:
+		return DetectorResult{Applicable: true, Answered: false, Reason: "swaync-client -D returned unexpected output: " + strings.TrimSpace(string(out))}
 	}
-	return false, false
 }
 
-func detectGNOME(ctx context.Context, look LookPathFunc, run RunFunc, timeout time.Duration) (bool, bool) {
-	if _, err := look("gsettings"); err != nil {
-		return false, false
+func (d DND) checkGNOME(ctx context.Context) DetectorResult {
+	serverMatch := d.serverContains("gnome-shell")
+	desktopMatch := d.hasDesktop("gnome")
+	if !serverMatch && !desktopMatch {
+		return DetectorResult{Reason: "not GNOME (server is not gnome-shell and XDG_CURRENT_DESKTOP has no GNOME)"}
 	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	out, err := run(cctx, "gsettings", "get", "org.gnome.desktop.notifications", "show-banners")
+	if _, err := d.look()("gsettings"); err != nil {
+		return DetectorResult{Reason: "GNOME desktop/server matched but gsettings not found"}
+	}
+	// Probe schema key existence / readability (do not assume).
+	cctx, cancel := context.WithTimeout(ctx, d.timeout())
+	out, err := d.run()(cctx, "gsettings", "get", "org.gnome.desktop.notifications", "show-banners")
 	cancel()
 	if err != nil {
-		return false, false
+		return DetectorResult{Reason: "GNOME gsettings schema/key unavailable: " + err.Error()}
 	}
 	switch strings.TrimSpace(strings.ToLower(string(out))) {
 	case "false":
-		return true, true // banners off == DND
+		why := "gsettings show-banners=false"
+		if serverMatch {
+			why = "server is gnome-shell; " + why
+		} else {
+			why = "XDG_CURRENT_DESKTOP contains GNOME; " + why
+		}
+		return DetectorResult{Applicable: true, Answered: true, On: true, Reason: why}
 	case "true":
-		return false, true
+		why := "gsettings show-banners=true"
+		if serverMatch {
+			why = "server is gnome-shell; " + why
+		} else {
+			why = "XDG_CURRENT_DESKTOP contains GNOME; " + why
+		}
+		return DetectorResult{Applicable: true, Answered: true, On: false, Reason: why}
+	default:
+		return DetectorResult{Applicable: true, Answered: false, Reason: "gsettings returned unexpected output: " + strings.TrimSpace(string(out))}
 	}
-	return false, false
 }
 
 // LookPathFunc looks up an executable on PATH.
@@ -283,14 +438,46 @@ func (d DND) StartupCheck(ctx context.Context, log *slog.Logger) DNDStatus {
 	if log == nil {
 		return st
 	}
-	if st.Warning != "" {
-		log.Warn("dnd detection unavailable; treating DND as off", "warning", st.Warning)
+	if st.State == DNDStateUnknown {
+		log.Warn("dnd detection unavailable; treating DND as off", "warning", st.Warning, "server", st.ServerName)
 	} else {
-		log.Debug("dnd detection", "on", st.On, "source", st.Source)
+		log.Debug("dnd detection", "state", st.State, "source", st.Source, "reason", st.Reason)
 	}
 	return st
 }
 
 func runCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
 	return exec.CommandContext(ctx, name, args...).Output()
+}
+
+// --- compatibility wrappers (used by older tests) ---
+
+func detectFreedesktopInhibited(ctx context.Context, look LookPathFunc, run RunFunc, timeout time.Duration) (bool, bool) {
+	d := DND{ServerName: "unknown", LookPath: look, Run: run, Timeout: timeout}
+	r := d.checkFreedesktopInhibited(ctx)
+	return r.On, r.Applicable && r.Answered
+}
+
+func detectMako(ctx context.Context, look LookPathFunc, run RunFunc, timeout time.Duration) (bool, bool) {
+	d := DND{ServerName: "mako", LookPath: look, Run: run, Timeout: timeout}
+	r := d.checkMako(ctx)
+	return r.On, r.Answered
+}
+
+func detectDunst(ctx context.Context, look LookPathFunc, run RunFunc, timeout time.Duration) (bool, bool) {
+	d := DND{ServerName: "dunst", LookPath: look, Run: run, Timeout: timeout}
+	r := d.checkDunst(ctx)
+	return r.On, r.Answered
+}
+
+func detectSwayNC(ctx context.Context, look LookPathFunc, run RunFunc, timeout time.Duration) (bool, bool) {
+	d := DND{ServerName: "swaync", LookPath: look, Run: run, Timeout: timeout}
+	r := d.checkSwayNC(ctx)
+	return r.On, r.Answered
+}
+
+func detectGNOME(ctx context.Context, look LookPathFunc, run RunFunc, timeout time.Duration) (bool, bool) {
+	d := DND{ServerName: "gnome-shell", LookPath: look, Run: run, Timeout: timeout}
+	r := d.checkGNOME(ctx)
+	return r.On, r.Answered
 }

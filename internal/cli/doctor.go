@@ -74,11 +74,12 @@ func runDoctor(ctx context.Context, cfg config.Config, dbPath string) []doctorCh
 	var checks []doctorCheck
 	checks = append(checks, checkAuth(ctx, cfg)...)
 	checks = append(checks, checkSessionBus(ctx))
-	checks = append(checks, checkNotificationServer(cfg)...)
+	notifChecks, serverName := checkNotificationServer(cfg)
+	checks = append(checks, notifChecks...)
 	checks = append(checks, checkSound(cfg)...)
 	checks = append(checks, checkOpener(cfg)...)
 	checks = append(checks, checkTerminal()...)
-	checks = append(checks, checkDND(ctx))
+	checks = append(checks, checkDND(ctx, serverName))
 	checks = append(checks, checkService())
 	checks = append(checks, checkStore(ctx, dbPath)...)
 	checks = append(checks, checkOldBash())
@@ -110,7 +111,7 @@ func checkSessionBus(ctx context.Context) doctorCheck {
 	return doctorCheck{Name: "session_bus", Status: "pass", Detail: "session bus reachable"}
 }
 
-func checkNotificationServer(cfg config.Config) []doctorCheck {
+func checkNotificationServer(cfg config.Config) ([]doctorCheck, string) {
 	var checks []doctorCheck
 	dbusClient, err := notify.Connect(nil)
 	if err != nil {
@@ -118,12 +119,12 @@ func checkNotificationServer(cfg config.Config) []doctorCheck {
 		ns, err2 := notify.NewNotifySendBackend(nil)
 		if err2 != nil {
 			checks = append(checks, doctorCheck{Name: "backend", Status: "fail", Detail: "no dbus server and notify-send not found", Hint: "Install a notification server or libnotify (notify-send)."})
-		} else {
-			info := ns.Server()
-			_ = ns.Close()
-			checks = append(checks, doctorCheck{Name: "backend", Status: "warn", Detail: fmt.Sprintf("active backend would be notify-send (dbus unavailable) version=%s", info.Version), Hint: "For richer actions, run a D-Bus notification server."})
+			return checks, ""
 		}
-		return checks
+		info := ns.Server()
+		_ = ns.Close()
+		checks = append(checks, doctorCheck{Name: "backend", Status: "warn", Detail: fmt.Sprintf("active backend would be notify-send (dbus unavailable) version=%s", info.Version), Hint: "For richer actions, run a D-Bus notification server."})
+		return checks, info.Name
 	}
 	info := dbusClient.Server()
 	caps := dbusClient.Capabilities()
@@ -146,7 +147,7 @@ func checkNotificationServer(cfg config.Config) []doctorCheck {
 		}
 		checks = append(checks, doctorCheck{Name: "backend", Status: "pass", Detail: "auto: " + why})
 	}
-	return checks
+	return checks, info.Name
 }
 
 func contains(ss []string, want string) bool {
@@ -209,12 +210,34 @@ func checkTerminal() []doctorCheck {
 	return []doctorCheck{{Name: "terminal", Status: "warn", Detail: "no terminal found for summary 'Open gitts' action", Hint: "Set open.terminal_command or $TERMINAL."}}
 }
 
-func checkDND(ctx context.Context) doctorCheck {
-	st := notify.NewDND().Detect(ctx)
-	if st.Source == "none" {
-		return doctorCheck{Name: "dnd", Status: "warn", Detail: "no DND detector answered; treating DND as off", Hint: "This is okay; DND suppression may not work on this desktop."}
+func checkDND(ctx context.Context, serverName string) doctorCheck {
+	st := notify.NewDND(serverName).Detect(ctx)
+
+	var skipped []string
+	for _, s := range st.Skipped {
+		skipped = append(skipped, fmt.Sprintf("%s (%s)", s.Name, s.Reason))
 	}
-	return doctorCheck{Name: "dnd", Status: "pass", Detail: fmt.Sprintf("detector=%s on=%v", st.Source, st.On)}
+	skippedStr := "none"
+	if len(skipped) > 0 {
+		skippedStr = strings.Join(skipped, "; ")
+	}
+
+	server := st.ServerName
+	if server == "" {
+		server = "(unknown)"
+	}
+
+	detail := fmt.Sprintf("server=%s dnd=%s detector=%s reason=%q skipped=%s", server, st.State, st.Source, st.Reason, skippedStr)
+
+	if st.State == notify.DNDStateUnknown {
+		return doctorCheck{
+			Name:   "dnd",
+			Status: "warn",
+			Detail: detail,
+			Hint:   "No applicable DND detector for this desktop/server; DND suppression will be treated as off.",
+		}
+	}
+	return doctorCheck{Name: "dnd", Status: "pass", Detail: detail}
 }
 
 func checkService() doctorCheck {

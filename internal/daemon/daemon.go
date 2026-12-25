@@ -243,7 +243,11 @@ func (d *Daemon) run(ctx context.Context) error {
 		backend.OnEvent(func(ev notify.Event) { d.handleEvent(context.Background(), ev) })
 	}
 
-	dnd := notify.NewDND()
+	serverName := ""
+	if backend != nil {
+		serverName = backend.Server().Name
+	}
+	dnd := notify.NewDND(serverName)
 	dnd.StartupCheck(ctx, d.log)
 	sound := &notify.Sound{Log: d.log, DND: dnd}
 	n := notify.NewNotifier(backend, sound, d.stateDir(), d.log)
