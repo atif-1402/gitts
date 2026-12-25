@@ -2,24 +2,89 @@ package tui
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
 	"charm.land/lipgloss/v2"
 
 	"github.com/atif-1402/gitts/internal/model"
-	"github.com/atif-1402/gitts/internal/sanitize"
 )
+
+func (m Model) viewContent() string {
+	if m.quitting {
+		return ""
+	}
+	w := m.width
+	h := m.height
+	if w <= 0 {
+		w = 100
+	}
+	if h <= 0 {
+		h = 30
+	}
+
+	header := m.renderHeader(w)
+	tabs := m.renderTabs(w)
+	footer := m.renderFooter(w)
+	bodyH := h - lipgloss.Height(header) - lipgloss.Height(tabs) - lipgloss.Height(footer)
+	if bodyH < 3 {
+		bodyH = 3
+	}
+	body := m.renderBodyLayout(w, bodyH)
+	out := strings.Join([]string{header, tabs, body, footer}, "\n")
+	// enforce exact height
+	return fitHeight(out, w, h)
+}
+
+func (m Model) renderHeader(w int) string {
+	left := "gitts"
+	if m.opts.Login != "" {
+		left += " · @" + sanitizeLine(m.opts.Login)
+	}
+	dot := "●"
+	daemon := "daemon running"
+	if !m.opts.DaemonAlive {
+		daemon = "daemon not running"
+	}
+	sync := "syncing..."
+	if m.synced {
+		ago := m.now().Sub(m.lastSync)
+		if ago < 0 {
+			ago = 0
+		}
+		sync = fmt.Sprintf("synced %ds ago", int(ago.Seconds()))
+	}
+	rightParts := []string{dot + " " + daemon, sync}
+	if m.opts.NextPoll > 0 {
+		rightParts = append(rightParts, fmt.Sprintf("next %ds", int(m.opts.NextPoll.Seconds())))
+	}
+	if m.opts.RateLimit != "" {
+		rightParts = append(rightParts, "rate "+sanitizeLine(m.opts.RateLimit))
+	}
+	right := strings.Join(rightParts, "  ")
+	if m.theme.NoColor {
+		// no color dot still conveys via text; keep dot char
+	} else if m.opts.DaemonAlive {
+		right = m.theme.OK.Render(dot) + " " + daemon + "  " + m.theme.TopBarDim.Render(strings.Join(rightParts[1:], "  "))
+	} else {
+		right = m.theme.Bad.Render(dot) + " " + daemon + "  " + m.theme.TopBarDim.Render(strings.Join(rightParts[1:], "  "))
+	}
+	if m.theme.NoColor {
+		right = strings.Join(rightParts, "  ")
+	}
+	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
+	if gap < 1 {
+		gap = 1
+	}
+	line := m.theme.TopBar.Render(left) + strings.Repeat(" ", gap) + right
+	return truncateDisplay(line, w)
+}
 
 func (m Model) renderTabs(w int) string {
 	parts := make([]string, 0, tabCount)
 	for i := Tab(0); i < tabCount; i++ {
-		label := i.String()
-		count := m.tabs[i].count
-		if m.tabs[i].loaded || i == m.active {
-			label = fmt.Sprintf("%s %d", label, count)
-		}
-		// tab number hint not shown in label to save space; 1-6 work
+		label := fmt.Sprintf("%s %d", i.String(), m.tabs[i].count)
 		if i == m.active {
 			parts = append(parts, m.theme.TabActive.Render("["+label+"]"))
 		} else {
@@ -27,40 +92,217 @@ func (m Model) renderTabs(w int) string {
 		}
 	}
 	line := strings.Join(parts, " ")
-	return m.theme.Normal.Width(w).MaxWidth(w).Render(truncateDisplay(line, w))
+	return truncateDisplay(line, w)
 }
 
-func (m Model) renderBody(w, h int) string {
+func (m Model) renderFooter(w int) string {
+	help := "j/k move  enter open  o browser  r read  d done  ? help  q quit"
+	if m.showHelp {
+		help = "esc close help  j/k scroll"
+	}
+	pos := m.positionText()
+	left := m.renderFooterKeys(help)
+	gap := w - lipgloss.Width(left) - lipgloss.Width(pos)
+	if gap < 1 {
+		gap = 1
+	}
+	return truncateDisplay(left+strings.Repeat(" ", gap)+m.theme.FooterDim.Render(pos), w)
+}
+
+func (m Model) renderFooterKeys(s string) string {
+	// simple key action formatting: "key action  key action"
+	parts := strings.Fields(s)
+	var out []string
+	for i := 0; i < len(parts); {
+		// pair key + action when possible
+		if i+1 < len(parts) {
+			out = append(out, m.theme.FooterKey.Render(parts[i])+" "+m.theme.FooterDim.Render(parts[i+1]))
+			i += 2
+		} else {
+			out = append(out, m.theme.FooterDim.Render(parts[i]))
+			i++
+		}
+	}
+	return strings.Join(out, m.theme.FooterDim.Render("  "))
+}
+
+func (m Model) positionText() string {
+	ts := m.tabs[m.active]
+	total := countSelectable(ts.rows)
+	if total == 0 {
+		return "0/0"
+	}
+	pos := 0
+	for i := 0; i <= ts.cursor && i < len(ts.rows); i++ {
+		if ts.rows[i].kind == rowItem {
+			pos++
+		}
+	}
+	if pos == 0 {
+		pos = 1
+	}
+	return fmt.Sprintf("%d/%d", pos, total)
+}
+
+func countSelectable(rows []row) int {
+	n := 0
+	for _, r := range rows {
+		if r.kind == rowItem {
+			n++
+		}
+	}
+	return n
+}
+
+func (m Model) renderBodyLayout(w, h int) string {
+	switch {
+	case w >= 120:
+		listW := w * 60 / 100
+		detailW := w - listW
+		list := m.renderListPanel(listW, h, true)
+		detail := m.renderDetailsPanel(detailW, h, false)
+		return joinHorizontal(list, detail)
+	case w >= 80:
+		detailH := 4 // 2 lines content + borders
+		if detailH > h/3 {
+			detailH = h / 3
+		}
+		listH := h - detailH
+		if listH < 3 {
+			listH = h
+			detailH = 0
+		}
+		list := m.renderListPanel(w, listH, true)
+		if detailH <= 0 {
+			return list
+		}
+		detail := m.renderDetailStrip(w, detailH)
+		return list + "\n" + detail
+	default:
+		return m.renderListPanel(w, h, true)
+	}
+}
+
+func (m Model) renderListPanel(w, h int, focused bool) string {
+	title := fmt.Sprintf("%s · %d", m.active.String(), m.tabs[m.active].count)
+	innerW := w - 4 // borders + padding
+	if innerW < 10 {
+		innerW = 10
+	}
+	innerH := h - 2
+	if innerH < 1 {
+		innerH = 1
+	}
+
+	content := m.renderListContent(innerW, innerH)
+	return m.renderPanel(title, content, w, h, focused)
+}
+
+func (m Model) renderPanel(title, content string, w, h int, focused bool) string {
+	borderStyle := m.theme.Border
+	titleStyle := m.theme.PanelTitleDim
+	if focused {
+		borderStyle = m.theme.BorderFocus
+		titleStyle = m.theme.PanelTitle
+	}
+	innerW := w - 2
+	if innerW < 1 {
+		innerW = 1
+	}
+	// top border with title
+	titleText := " " + sanitizeLine(title) + " "
+	topFill := innerW - lipgloss.Width(titleText)
+	if topFill < 0 {
+		titleText = truncateDisplay(titleText, innerW)
+		topFill = innerW - lipgloss.Width(titleText)
+	}
+	top := borderStyle.Render("╭") + titleStyle.Render(titleText) + borderStyle.Render(strings.Repeat("─", max(0, topFill))+"╮")
+	bottom := borderStyle.Render("╰" + strings.Repeat("─", innerW) + "╯")
+
+	lines := strings.Split(content, "\n")
+	innerH := h - 2
+	for len(lines) < innerH {
+		lines = append(lines, strings.Repeat(" ", innerW))
+	}
+	if len(lines) > innerH {
+		lines = lines[:innerH]
+	}
+	var b strings.Builder
+	b.WriteString(top)
+	for _, line := range lines {
+		b.WriteString("\n")
+		b.WriteString(borderStyle.Render("│"))
+		b.WriteString(padRight(truncateDisplay(line, innerW), innerW))
+		b.WriteString(borderStyle.Render("│"))
+	}
+	b.WriteString("\n")
+	b.WriteString(bottom)
+	return b.String()
+}
+
+func (m Model) listInnerHeight(h int) int { return max(1, h-2) }
+
+func (m Model) renderListContent(innerW, innerH int) string {
 	ts := m.tabs[m.active]
 	if !ts.loaded {
-		return padLines(m.theme.Dim.Render("Loading..."), w, h)
+		return m.centerBlock(innerW, innerH, []string{m.theme.Dim.Render("Loading…")})
 	}
-	if len(ts.items) == 0 {
-		msg := emptyMessage(m.active)
-		return padLines(m.theme.Dim.Render(msg), w, h)
+	if len(ts.rows) == 0 || countSelectable(ts.rows) == 0 {
+		return m.renderEmptyState(innerW, innerH)
 	}
 
-	ts = visibleTabState(ts, h)
-	end := ts.offset + h
-	if end > len(ts.items) {
-		end = len(ts.items)
+	comfortable := m.isComfortable(innerW, innerH)
+	rowH := 1
+	if comfortable {
+		rowH = 2
 	}
-	lines := make([]string, 0, h)
-	for idx := ts.offset; idx < end; idx++ {
-		lines = append(lines, m.renderRow(ts.items[idx], idx == ts.cursor, w))
+	// reserve 1 column for scrollbar
+	textW := innerW - 1
+	if textW < 10 {
+		textW = innerW
 	}
-	return padLines(strings.Join(lines, "\n"), w, h)
+
+	visibleRows := max(1, innerH/rowH)
+	// adjust offset to keep cursor visible
+	ts = ensureCursorVisible(ts, visibleRows)
+	m.tabs[m.active] = ts // note: value receiver; used for rendering only
+
+	var lines []string
+	end := ts.offset + visibleRows
+	if end > len(ts.rows) {
+		end = len(ts.rows)
+	}
+	for i := ts.offset; i < end; i++ {
+		r := ts.rows[i]
+		if r.kind == rowHeader {
+			lines = append(lines, m.renderSectionHeader(r.header, textW))
+			if comfortable {
+				// headers take 1 line; add spacer? no, keep compact
+			}
+			continue
+		}
+		selected := i == ts.cursor
+		if comfortable {
+			lines = append(lines, m.renderItemComfortable(r.item, selected, textW)...)
+		} else {
+			lines = append(lines, m.renderItemCompact(r.item, selected, textW))
+		}
+	}
+	// add scrollbar
+	lines = m.addScrollbar(lines, ts.offset, visibleRows, len(ts.rows), innerH, innerW)
+	return strings.Join(lines, "\n")
 }
 
-func visibleTabState(ts tabState, h int) tabState {
-	if h <= 0 {
-		h = 1
+func ensureCursorVisible(ts tabState, visibleRows int) tabState {
+	if visibleRows < 1 {
+		visibleRows = 1
 	}
+	// cursor index is in rows; visibleRows counts rows (headers+items) roughly
 	if ts.cursor < ts.offset {
 		ts.offset = ts.cursor
 	}
-	if ts.cursor >= ts.offset+h {
-		ts.offset = ts.cursor - h + 1
+	if ts.cursor >= ts.offset+visibleRows {
+		ts.offset = ts.cursor - visibleRows + 1
 	}
 	if ts.offset < 0 {
 		ts.offset = 0
@@ -68,87 +310,660 @@ func visibleTabState(ts tabState, h int) tabState {
 	return ts
 }
 
-func (m Model) renderRow(it model.Item, selected bool, w int) string {
-	// Every string from GitHub must be sanitized before terminal rendering.
-	title := sanitize.Line(it.Title)
-	repo := sanitize.Line(it.Repo)
-	reason := sanitize.Line(string(it.Reason))
-	state := sanitize.Line(it.State)
-	actor := sanitize.Line(it.Actor)
-	_ = actor
-
-	dot := " "
-	if it.Unread {
-		dot = "●"
+func (m Model) isComfortable(innerW, innerH int) bool {
+	switch strings.ToLower(strings.TrimSpace(m.opts.Density)) {
+	case "compact":
+		return false
+	case "comfortable":
+		return true
+	default:
+		return innerH >= 24
 	}
-	kind := m.kindGlyph(it.Kind)
-	st := stateBadge(state, it.Kind)
-	reasonChip := reasonLabel(reason)
+}
+
+func (m Model) renderEmptyState(w, h int) string {
+	msg, hint := emptyMessage(m.active)
+	return m.centerBlock(w, h, []string{m.theme.Normal.Render(msg), m.theme.Dim.Render(hint)})
+}
+
+func (m Model) centerBlock(w, h int, lines []string) string {
+	if h < len(lines) {
+		h = len(lines)
+	}
+	topPad := (h - len(lines)) / 2
+	out := make([]string, 0, h)
+	for i := 0; i < topPad; i++ {
+		out = append(out, strings.Repeat(" ", w))
+	}
+	for _, line := range lines {
+		pad := (w - lipgloss.Width(line)) / 2
+		if pad < 0 {
+			pad = 0
+		}
+		out = append(out, truncateDisplay(strings.Repeat(" ", pad)+line, w))
+	}
+	for len(out) < h {
+		out = append(out, strings.Repeat(" ", w))
+	}
+	return strings.Join(out, "\n")
+}
+
+func emptyMessage(tab Tab) (string, string) {
+	switch tab {
+	case TabInbox:
+		return "Inbox zero. Nothing needs you.", "New notifications will show up here."
+	case TabReviews:
+		return "No review requests.", "PRs waiting on your review appear here."
+	case TabPRs:
+		return "No pull requests.", "Your open PRs will appear here."
+	case TabIssues:
+		return "No issues.", "Issues you authored/are assigned to appear here."
+	case TabDiscussions:
+		return "No discussions.", "Your discussions will appear here."
+	case TabHistory:
+		return "No history yet.", "Done items will appear here."
+	default:
+		return "Nothing here.", ""
+	}
+}
+
+func (m Model) renderSectionHeader(title string, w int) string {
+	t := "── " + sanitizeLine(title) + " "
+	fill := w - lipgloss.Width(t)
+	if fill < 0 {
+		t = truncateDisplay(t, w)
+		fill = w - lipgloss.Width(t)
+	}
+	return m.theme.Dim.Render(t + strings.Repeat("─", max(0, fill)))
+}
+
+func (m Model) renderItemComfortable(it model.Item, selected bool, w int) []string {
+	glyph := m.icons.GlyphItem(it)
+	title := sanitizeLine(it.Title)
 	age := relativeAge(m.now(), it.UpdatedAt)
-
-	// Fixed-ish columns: dot(1) kind(2) state(8) reason(12) repo(22) title(rest) age(4)
-	stateW := 8
-	reasonW := 12
-	repoW := 22
-	ageW := 5
-	prefix := fmt.Sprintf("%s %s %-*s %-*s ", dot, kind, stateW, truncPad(st, stateW), reasonW, truncPad(reasonChip, reasonW))
-	repoPart := truncPad(repo, repoW) + "  "
-	suffix := " " + truncPad(age, ageW)
-
-	prefixW := lipgloss.Width(prefix)
-	repoPartW := lipgloss.Width(repoPart)
-	suffixW := lipgloss.Width(suffix)
-	titleW := w - prefixW - repoPartW - suffixW
-	if titleW < 10 {
-		titleW = 10
+	newBadge := ""
+	if t, ok := m.newBadges[it.Key]; ok && m.now().Sub(t) <= 8*time.Second {
+		newBadge = " NEW"
 	}
-	title = truncPad(title, titleW)
-
-	line := prefix + repoPart + title + suffix
-	line = truncateDisplay(line, w)
-	// pad to width so selection background is consistent
-	pad := w - lipgloss.Width(line)
-	if pad > 0 {
-		line += strings.Repeat(" ", pad)
+	// line 1: glyph + title + age
+	left1 := glyph + " " + title + newBadge
+	right1 := age
+	gap := w - lipgloss.Width(left1) - lipgloss.Width(right1)
+	if gap < 1 {
+		// truncate title
+		titleW := w - lipgloss.Width(glyph+"  "+newBadge) - lipgloss.Width(right1) - 1
+		if titleW < 5 {
+			titleW = 5
+		}
+		left1 = glyph + " " + truncPad(title, titleW) + newBadge
+		gap = w - lipgloss.Width(left1) - lipgloss.Width(right1)
+		if gap < 1 {
+			gap = 1
+		}
 	}
+	line1 := left1 + strings.Repeat(" ", gap) + right1
+
+	// line 2: dim meta
+	meta := []string{}
+	repo := sanitizeLine(it.Repo)
+	if repo != "" {
+		ref := repo
+		if it.Number > 0 {
+			ref = fmt.Sprintf("%s#%d", repo, it.Number)
+		}
+		meta = append(meta, ref)
+	}
+	if it.State != "" {
+		meta = append(meta, "["+sanitizeLine(it.State)+"]")
+	}
+	if it.Reason != "" {
+		meta = append(meta, sanitizeLine(strings.ReplaceAll(it.Reason, "_", " ")))
+	}
+	if it.Actor != "" {
+		meta = append(meta, "@"+sanitizeLine(it.Actor))
+	}
+	// CI/review placeholders (store data only; fields may not exist yet)
+	_ = it
+	line2 := "  " + strings.Join(meta, " · ")
+	line1 = truncateDisplay(line1, w)
+	line2 = truncateDisplay(line2, w)
+	line1 = padRight(line1, w)
+	line2 = padRight(line2, w)
 
 	if selected {
+		bar := "▌"
+		if m.theme.NoColor {
+			bar = ">"
+		}
+		return []string{
+			m.renderSelectedLine(bar, line1, w),
+			m.renderSelectedLine(" ", line2, w),
+		}
+	}
+	// colorize line1 parts? keep simple but include state/reason coloring in line2 by rebuilding
+	line2 = m.colorizeMetaLine(it, w)
+	line1 = m.theme.Normal.Render(truncateDisplay(padRight(stripANSI(line1), w), w))
+	if !m.theme.NoColor {
+		line1 = m.colorizeTitleLine(it, glyph, title, age, newBadge, w)
+	}
+	return []string{line1, line2}
+}
+
+func (m Model) colorizeTitleLine(it model.Item, glyph, title, age, newBadge string, w int) string {
+	left := glyph + " " + sanitizeLine(title)
+	if newBadge != "" {
+		left += m.theme.Accent.Render(newBadge)
+	}
+	right := m.theme.Dim.Render(age)
+	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
+	if gap < 1 {
+		titleW := w - lipgloss.Width(glyph+"  "+newBadge) - lipgloss.Width(age) - 1
+		if titleW < 5 {
+			titleW = 5
+		}
+		left = glyph + " " + truncPad(sanitizeLine(title), titleW)
+		if newBadge != "" {
+			left += m.theme.Accent.Render(newBadge)
+		}
+		gap = w - lipgloss.Width(left) - lipgloss.Width(right)
+		if gap < 1 {
+			gap = 1
+		}
+	}
+	return left + strings.Repeat(" ", gap) + right
+}
+
+func (m Model) colorizeMetaLine(it model.Item, w int) string {
+	repo := sanitizeLine(it.Repo)
+	ref := repo
+	if it.Number > 0 && repo != "" {
+		parts := strings.SplitN(repo, "/", 2)
+		if len(parts) == 2 {
+			ref = m.theme.Dim.Render(parts[0]+"/") + m.theme.Normal.Render(parts[1]) + m.theme.Dim.Render(fmt.Sprintf("#%d", it.Number))
+		} else {
+			ref = m.theme.Normal.Render(repo) + m.theme.Dim.Render(fmt.Sprintf("#%d", it.Number))
+		}
+	} else {
+		ref = m.theme.Dim.Render(repo)
+	}
+	segs := []string{"  " + ref}
+	if it.State != "" {
+		segs = append(segs, m.theme.StateStyle(it.State).Render("["+sanitizeLine(it.State)+"]"))
+	}
+	if it.Reason != "" {
+		rs := m.theme.ReasonStyle(it.Reason)
+		segs = append(segs, rs.Render(sanitizeLine(strings.ReplaceAll(it.Reason, "_", " "))))
+	}
+	if it.Actor != "" {
+		segs = append(segs, m.theme.Dim.Render("@"+sanitizeLine(it.Actor)))
+	}
+	line := strings.Join(segs, m.theme.Dim.Render(" · "))
+	return padRight(truncateDisplay(line, w), w)
+}
+
+func (m Model) renderSelectedLine(prefix, line string, w int) string {
+	// line is already padded to w
+	innerW := w - lipgloss.Width(prefix)
+	if innerW < 0 {
+		innerW = 0
+	}
+	content := truncateDisplay(line, innerW)
+	content = padRight(content, innerW)
+	if m.theme.Selection == "bar" || m.theme.NoColor {
+		return m.theme.SelectedBar.Render(prefix) + m.theme.Selected.Render(content)
+	}
+	// reverse/bg: render whole row with selection style
+	return m.theme.Selected.Render(truncateDisplay(prefix+content, w))
+}
+
+func (m Model) renderItemCompact(it model.Item, selected bool, w int) string {
+	glyph := m.icons.GlyphItem(it)
+	title := sanitizeLine(it.Title)
+	repo := sanitizeLine(it.Repo)
+	reason := sanitizeLine(strings.ReplaceAll(it.Reason, "_", " "))
+	state := sanitizeLine(it.State)
+	age := relativeAge(m.now(), it.UpdatedAt)
+
+	// priority drop order on narrow widths: actor, reason, repo, state, age? Keep documented.
+	parts := []string{}
+	parts = append(parts, glyph)
+	if state != "" {
+		parts = append(parts, fmt.Sprintf("%-6s", truncPad(state, 6)))
+	}
+	if w >= 90 && reason != "" {
+		parts = append(parts, fmt.Sprintf("%-12s", truncPad(reason, 12)))
+	}
+	if w >= 70 && repo != "" {
+		parts = append(parts, truncPad(repo, 20))
+	}
+	prefix := strings.Join(parts, " ") + " "
+	ageStr := " " + age
+	titleW := w - lipgloss.Width(prefix) - lipgloss.Width(ageStr)
+	if titleW < 5 {
+		titleW = 5
+	}
+	line := prefix + truncPad(title, titleW) + ageStr
+	line = truncateDisplay(padRight(line, w), w)
+
+	if selected {
+		bar := "▌"
+		if m.theme.NoColor {
+			bar = ">"
+		}
+		if m.theme.Selection == "bar" || m.theme.NoColor {
+			return m.theme.SelectedBar.Render(bar) + m.theme.Selected.Render(padRight(truncateDisplay(stripANSI(line), w-lipgloss.Width(bar)), w-lipgloss.Width(bar)))
+		}
 		return m.theme.Selected.Render(line)
 	}
-	// subtle styling: dim repo owner? keep simple and column-safe
-	return m.theme.Normal.Render(line)
-}
-
-func (m Model) kindGlyph(k model.Kind) string {
-	return m.icons.Glyph(k)
-}
-
-func stateBadge(state string, kind model.Kind) string {
-	if state == "" {
-		return string(kind)
+	if m.theme.NoColor {
+		return line
 	}
-	switch strings.ToLower(state) {
-	case "open":
-		return "open"
-	case "closed":
-		return "closed"
-	case "merged":
-		return "merged"
-	case "draft":
-		return "draft"
-	case "answered":
-		return "answered"
+	// apply state color for state token
+	return m.colorizeCompactLine(it, glyph, title, repo, reason, state, age, w)
+}
+
+func (m Model) colorizeCompactLine(it model.Item, glyph, title, repo, reason, state, age string, w int) string {
+	ageStr := " " + age
+	var prefix string
+	prefix = glyph + " "
+	if state != "" {
+		prefix += m.theme.StateStyle(it.State).Render(fmt.Sprintf("%-6s", truncPad(sanitizeLine(state), 6))) + " "
+	}
+	if w >= 90 && reason != "" {
+		prefix += m.theme.ReasonStyle(it.Reason).Render(fmt.Sprintf("%-12s", truncPad(sanitizeLine(reason), 12))) + " "
+	}
+	if w >= 70 && repo != "" {
+		prefix += m.theme.Dim.Render(truncPad(sanitizeLine(repo), 20)) + " "
+	}
+	titleW := w - lipgloss.Width(prefix) - lipgloss.Width(ageStr)
+	if titleW < 5 {
+		titleW = 5
+	}
+	line := prefix + m.theme.Normal.Render(truncPad(sanitizeLine(title), titleW)) + m.theme.Dim.Render(ageStr)
+	return padRight(truncateDisplay(line, w), w)
+}
+
+func (m Model) renderDetailsPanel(w, h int, focused bool) string {
+	title := "Details"
+	innerW := w - 4
+	if innerW < 10 {
+		innerW = 10
+	}
+	innerH := h - 2
+	if innerH < 1 {
+		innerH = 1
+	}
+	item, ok := m.selectedItem()
+	if !ok {
+		return m.renderPanel(title, m.centerBlock(innerW, innerH, []string{m.theme.Dim.Render("No selection")}), w, h, focused)
+	}
+	lines := m.detailLines(item, innerW)
+	return m.renderPanel(title, strings.Join(fitLines(lines, innerW, innerH), "\n"), w, h, focused)
+}
+
+func (m Model) renderDetailStrip(w, h int) string {
+	innerW := w - 4
+	innerH := h - 2
+	if innerW < 10 || innerH < 1 {
+		return ""
+	}
+	item, ok := m.selectedItem()
+	title := "Details"
+	if !ok {
+		return m.renderPanel(title, strings.Repeat(" ", innerW), w, h, false)
+	}
+	lines := m.detailLines(item, innerW)
+	if len(lines) > innerH {
+		lines = lines[:innerH]
+	}
+	return m.renderPanel(title, strings.Join(fitLines(lines, innerW, innerH), "\n"), w, h, false)
+}
+
+func (m Model) selectedItem() (model.Item, bool) {
+	ts := m.tabs[m.active]
+	if ts.cursor < 0 || ts.cursor >= len(ts.rows) {
+		return model.Item{}, false
+	}
+	r := ts.rows[ts.cursor]
+	if r.kind != rowItem {
+		return model.Item{}, false
+	}
+	return r.item, true
+}
+
+func (m Model) detailLines(it model.Item, w int) []string {
+	var lines []string
+	add := func(label, value string) {
+		if strings.TrimSpace(value) == "" {
+			return
+		}
+		lines = append(lines, truncateDisplay(m.theme.Dim.Render(label+": ")+m.theme.Normal.Render(sanitizeLine(value)), w))
+	}
+	// Full wrapped title
+	title := sanitizeLine(it.Title)
+	for _, l := range wrapText(title, w) {
+		lines = append(lines, m.theme.Normal.Render(l))
+	}
+	if it.Repo != "" {
+		ref := sanitizeLine(it.Repo)
+		if it.Number > 0 {
+			ref = fmt.Sprintf("%s#%d", ref, it.Number)
+		}
+		add("Repo", ref)
+	}
+	if it.State != "" {
+		lines = append(lines, truncateDisplay(m.theme.Dim.Render("State: ")+m.theme.StateStyle(it.State).Render(sanitizeLine(it.State)), w))
+	}
+	if it.Reason != "" {
+		add("Reason", strings.ReplaceAll(it.Reason, "_", " "))
+	}
+	if it.Actor != "" {
+		add("Actor", "@"+it.Actor)
+	}
+	// CI/review/comment count fields not in model yet; omit (no empty labels)
+	if !it.UpdatedAt.IsZero() {
+		rel := relativeAge(m.now(), it.UpdatedAt)
+		abs := it.UpdatedAt.Local().Format("2006-01-02 15:04")
+		add("Updated", rel+" ("+abs+")")
+	}
+	if it.WebURL != "" {
+		lines = append(lines, m.theme.Dim.Render("URL:"))
+		for _, l := range wrapText(sanitizeLine(it.WebURL), w) {
+			lines = append(lines, m.theme.Dim.Render(l))
+		}
+	}
+	if len(lines) == 0 {
+		lines = append(lines, m.theme.Dim.Render("No details"))
+	}
+	return lines
+}
+
+func wrapText(s string, w int) []string {
+	if w <= 1 {
+		return []string{s}
+	}
+	words := strings.Fields(s)
+	if len(words) == 0 {
+		return []string{""}
+	}
+	var lines []string
+	cur := ""
+	for _, word := range words {
+		if cur == "" {
+			cur = word
+			continue
+		}
+		if lipgloss.Width(cur+" "+word) <= w {
+			cur += " " + word
+		} else {
+			lines = append(lines, cur)
+			cur = word
+		}
+	}
+	if cur != "" {
+		lines = append(lines, cur)
+	}
+	// hard wrap long single tokens
+	var out []string
+	for _, l := range lines {
+		for lipgloss.Width(l) > w {
+			out = append(out, truncateDisplay(l, w))
+			// advance by w runes roughly; simple
+			l = tailByWidth(l, w)
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+func tailByWidth(s string, skip int) string {
+	cur := 0
+	for i, r := range s {
+		rw := lipgloss.Width(string(r))
+		if cur+rw > skip {
+			return s[i:]
+		}
+		cur += rw
+	}
+	return ""
+}
+
+func fitLines(lines []string, w, h int) []string {
+	out := make([]string, 0, h)
+	for _, l := range lines {
+		out = append(out, padRight(truncateDisplay(l, w), w))
+		if len(out) >= h {
+			break
+		}
+	}
+	for len(out) < h {
+		out = append(out, strings.Repeat(" ", w))
+	}
+	return out
+}
+
+func (m Model) addScrollbar(lines []string, offset, visible, total, innerH, innerW int) []string {
+	// normalize lines to innerH
+	for len(lines) < innerH {
+		lines = append(lines, "")
+	}
+	if len(lines) > innerH {
+		lines = lines[:innerH]
+	}
+	// pad content to innerW-1 then add scrollbar char
+	barW := 1
+	contentW := innerW - barW
+	if contentW < 1 {
+		contentW = innerW
+		barW = 0
+	}
+	out := make([]string, 0, innerH)
+	for i := 0; i < innerH; i++ {
+		line := ""
+		if i < len(lines) {
+			line = lines[i]
+		}
+		line = padRight(truncateDisplay(line, contentW), contentW)
+		if barW == 0 {
+			out = append(out, line)
+			continue
+		}
+		out = append(out, line+m.scrollChar(i, innerH, offset, visible, total))
+	}
+	return out
+}
+
+func (m Model) scrollChar(row, height, offset, visible, total int) string {
+	if total <= visible || height <= 0 {
+		return m.theme.Dim.Render(" ")
+	}
+	thumbH := max(1, height*visible/total)
+	thumbStart := (height - thumbH) * offset / max(1, total-visible)
+	if row >= thumbStart && row < thumbStart+thumbH {
+		return m.theme.Accent.Render("┃")
+	}
+	return m.theme.Dim.Render("│")
+}
+
+func buildRows(tab Tab, items []model.Item, now time.Time) []row {
+	if len(items) == 0 {
+		return nil
+	}
+	groups := groupItems(tab, items, now)
+	var out []row
+	for _, g := range groups {
+		out = append(out, row{kind: rowHeader, header: g.name})
+		for _, it := range g.items {
+			out = append(out, row{kind: rowItem, item: it})
+		}
+	}
+	return out
+}
+
+type group struct {
+	name  string
+	items []model.Item
+}
+
+func groupItems(tab Tab, items []model.Item, now time.Time) []group {
+	switch tab {
+	case TabInbox:
+		return groupInbox(items, now)
+	case TabPRs:
+		return groupPRs(items)
+	case TabIssues, TabDiscussions:
+		return groupByState(items)
+	case TabHistory:
+		return groupHistory(items, now)
 	default:
-		return state
+		return []group{{name: "Items", items: items}}
 	}
 }
 
-func reasonLabel(reason string) string {
-	reason = strings.ReplaceAll(reason, "_", " ")
-	if reason == "" {
-		return "-"
+func groupInbox(items []model.Item, now time.Time) []group {
+	buckets := map[string][]model.Item{"Today": {}, "Yesterday": {}, "This week": {}, "Older": {}}
+	order := []string{"Today", "Yesterday", "This week", "Older"}
+	for _, it := range items {
+		buckets[inboxBucket(now, it.UpdatedAt)] = append(buckets[inboxBucket(now, it.UpdatedAt)], it)
 	}
-	return reason
+	var out []group
+	for _, name := range order {
+		if len(buckets[name]) > 0 {
+			out = append(out, group{name: name, items: buckets[name]})
+		}
+	}
+	return out
+}
+
+func inboxBucket(now, t time.Time) string {
+	if t.IsZero() {
+		return "Older"
+	}
+	ny, nm, nd := now.Date()
+	ty, tm, td := t.Date()
+	if ny == ty && nm == tm && nd == td {
+		return "Today"
+	}
+	y := now.AddDate(0, 0, -1)
+	yy, ym, yd := y.Date()
+	if ty == yy && tm == ym && td == yd {
+		return "Yesterday"
+	}
+	if now.Sub(t) < 7*24*time.Hour {
+		return "This week"
+	}
+	return "Older"
+}
+
+func groupPRs(items []model.Item) []group {
+	buckets := map[string][]model.Item{"Needs attention": {}, "Open": {}, "Draft": {}, "Recently merged or closed": {}}
+	order := []string{"Needs attention", "Open", "Draft", "Recently merged or closed"}
+	for _, it := range items {
+		name := prBucket(it)
+		buckets[name] = append(buckets[name], it)
+	}
+	var out []group
+	for _, name := range order {
+		if len(buckets[name]) > 0 {
+			out = append(out, group{name: name, items: buckets[name]})
+		}
+	}
+	return out
+}
+
+func prBucket(it model.Item) string {
+	state := strings.ToLower(it.State)
+	if it.Attention || state == "changes_requested" || it.Reason == "review_requested" {
+		return "Needs attention"
+	}
+	switch state {
+	case "merged", "closed":
+		return "Recently merged or closed"
+	case "draft":
+		return "Draft"
+	default:
+		return "Open"
+	}
+}
+
+func groupByState(items []model.Item) []group {
+	open, closed := []model.Item{}, []model.Item{}
+	for _, it := range items {
+		switch strings.ToLower(it.State) {
+		case "closed", "merged", "answered":
+			closed = append(closed, it)
+		default:
+			open = append(open, it)
+		}
+	}
+	var out []group
+	if len(open) > 0 {
+		out = append(out, group{name: "Open", items: open})
+	}
+	if len(closed) > 0 {
+		out = append(out, group{name: "Closed", items: closed})
+	}
+	return out
+}
+
+func groupHistory(items []model.Item, _ time.Time) []group {
+	byDay := map[string][]model.Item{}
+	var days []string
+	for _, it := range items {
+		day := "Unknown day"
+		if !it.UpdatedAt.IsZero() {
+			day = it.UpdatedAt.Local().Format("2006-01-02")
+		}
+		if _, ok := byDay[day]; !ok {
+			days = append(days, day)
+		}
+		byDay[day] = append(byDay[day], it)
+	}
+	sort.Slice(days, func(i, j int) bool { return days[i] > days[j] })
+	var out []group
+	for _, d := range days {
+		out = append(out, group{name: d, items: byDay[d]})
+	}
+	return out
+}
+
+func joinHorizontal(left, right string) string {
+	ll := strings.Split(left, "\n")
+	rl := strings.Split(right, "\n")
+	n := max(len(ll), len(rl))
+	wl := 0
+	for _, l := range ll {
+		if lipgloss.Width(l) > wl {
+			wl = lipgloss.Width(l)
+		}
+	}
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		l := ""
+		r := ""
+		if i < len(ll) {
+			l = ll[i]
+		}
+		if i < len(rl) {
+			r = rl[i]
+		}
+		out = append(out, padRight(l, wl)+r)
+	}
+	return strings.Join(out, "\n")
+}
+
+func fitHeight(s string, w, h int) string {
+	lines := strings.Split(s, "\n")
+	if len(lines) > h {
+		lines = lines[:h]
+	}
+	for len(lines) < h {
+		lines = append(lines, strings.Repeat(" ", max(0, w)))
+	}
+	for i, l := range lines {
+		lines[i] = truncateDisplay(padRight(l, w), w)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func relativeAge(now, t time.Time) string {
@@ -171,40 +986,6 @@ func relativeAge(now, t time.Time) string {
 	}
 }
 
-func emptyMessage(tab Tab) string {
-	switch tab {
-	case TabInbox:
-		return "Inbox zero. You're all caught up."
-	case TabHistory:
-		return "No history yet."
-	default:
-		return "Nothing here."
-	}
-}
-
-func (m Model) renderBottomBar(w int) string {
-	if m.showHelp {
-		return m.theme.Help.Width(w).MaxWidth(w).Render(m.help.FullHelpView(m.keys.FullHelp()))
-	}
-	return m.theme.Help.Width(w).MaxWidth(w).Render(m.help.View(m.keys))
-}
-
-func padLines(s string, w, h int) string {
-	lines := strings.Split(s, "\n")
-	if len(lines) > h {
-		lines = lines[:h]
-	}
-	// pad width of each line and height
-	out := make([]string, 0, h)
-	for _, line := range lines {
-		out = append(out, truncateDisplay(padRight(line, w), w))
-	}
-	for len(out) < h {
-		out = append(out, strings.Repeat(" ", w))
-	}
-	return strings.Join(out, "\n")
-}
-
 func padRight(s string, w int) string {
 	n := lipgloss.Width(s)
 	if n >= w {
@@ -220,34 +1001,21 @@ func truncateDisplay(s string, w int) string {
 	if lipgloss.Width(s) <= w {
 		return s
 	}
-	// rune-safe truncation by display width
+	if w <= 1 {
+		return "…"
+	}
 	var b strings.Builder
 	cur := 0
+	limit := w - 1
 	for _, r := range s {
 		rw := lipgloss.Width(string(r))
-		if cur+rw > w {
+		if cur+rw > limit {
 			break
 		}
 		b.WriteRune(r)
 		cur += rw
 	}
-	res := b.String()
-	// If we cut, put ellipsis when possible.
-	if lipgloss.Width(s) > w && w > 1 {
-		b.Reset()
-		cur = 0
-		limit := w - 1
-		for _, r := range s {
-			rw := lipgloss.Width(string(r))
-			if cur+rw > limit {
-				break
-			}
-			b.WriteRune(r)
-			cur += rw
-		}
-		return b.String() + "…"
-	}
-	return res
+	return b.String() + "…"
 }
 
 func truncPad(s string, w int) string {
@@ -255,4 +1023,30 @@ func truncPad(s string, w int) string {
 	return padRight(s, w)
 }
 
-func lipglossWidth(s string) int { return lipgloss.Width(s) }
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func stripANSI(s string) string {
+	// Minimal: our no-color path should not produce ANSI. Keep as fallback.
+	// But avoid importing ansi package; this is only used in no-color fallback.
+	out := make([]rune, 0, len(s))
+	inEsc := false
+	for _, r := range s {
+		if r == 0x1b {
+			inEsc = true
+			continue
+		}
+		if inEsc {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+				inEsc = false
+			}
+			continue
+		}
+		out = append(out, r)
+	}
+	return string(out)
+}

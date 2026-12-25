@@ -49,6 +49,10 @@ mute_authors = ["dependabot[bot]"]   # still stored, just never notified
 [tui]
 preview = "right"            # right | bottom | off
 default_tab = "inbox"        # inbox | reviews | prs | issues | discussions | done
+density = "comfortable"      # comfortable | compact
+selection = "bar"            # bar | reverse | bg
+theme = "ansi"               # ansi | catppuccin-mocha | tokyo-night | gruvbox-dark | nord
+# colors = { accent = "4" }  # per-role overrides (hex or ansi index)
 
 # Optional rule engine; first match wins. Uncomment to use (milestone M6):
 #

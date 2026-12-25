@@ -155,6 +155,7 @@ dashboard (run "gitts" with no arguments on a terminal).`,
 		app.newUninstallCmd(),
 		app.newStatusCmd(),
 		app.newLogsCmd(),
+		app.newTUICmd(),
 	)
 	app.addActionCmds(root)
 	return root
@@ -195,20 +196,32 @@ func runTUI(app *App) error {
 	}
 	defer func() { _ = st.Close() }()
 
-	cfg := config.Defaults()
-	style := icons.New(cfg.Icons.Mode, cfg.Icons.Padding, cfg.Icons.Mode == "ascii")
+	cfgPath := app.ConfigPath
+	if cfgPath == "" {
+		cfgPath = config.File()
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		cfg = config.Defaults()
+	}
+	style := icons.New(cfg.Icons.TUI, cfg.Icons.Padding, false)
 	daemonAlive := ipc.Available(config.SocketPath())
 
 	opts := tui.Options{
-		Store:       st,
-		IconStyle:   style,
-		Now:         time.Now,
-		Start:       start,
-		Timing:      os.Getenv("GITTS_TUI_TIMING") == "1",
-		TimingOut:   app.Err,
-		NoColor:     app.NoColor || os.Getenv("NO_COLOR") != "",
-		Login:       "",
-		DaemonAlive: daemonAlive,
+		Store:          st,
+		IconStyle:      style,
+		Now:            time.Now,
+		Start:          start,
+		Timing:         os.Getenv("GITTS_TUI_TIMING") == "1",
+		TimingOut:      app.Err,
+		NoColor:        app.NoColor || os.Getenv("NO_COLOR") != "",
+		Login:          "",
+		DaemonAlive:    daemonAlive,
+		ThemeName:      cfg.TUI.Theme,
+		Selection:      cfg.TUI.Selection,
+		Density:        cfg.TUI.Density,
+		DefaultTab:     cfg.TUI.DefaultTab,
+		ColorOverrides: cfg.TUI.Colors,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

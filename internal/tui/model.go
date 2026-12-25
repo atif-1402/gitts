@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"strings"
 	"time"
@@ -25,18 +24,25 @@ type Store interface {
 
 // Options configures the TUI.
 type Options struct {
-	Store       Store
-	IconStyle   icons.Style
-	Now         func() time.Time
-	Start       time.Time
-	Timing      bool
-	TimingOut   io.Writer
-	NoColor     bool
-	Login       string
-	DaemonAlive bool
-	// InitialWidth/Height are used for deterministic tests (skip WindowSizeMsg).
-	InitialWidth  int
-	InitialHeight int
+	Store          Store
+	IconStyle      icons.Style
+	Now            func() time.Time
+	Start          time.Time
+	Timing         bool
+	TimingOut      io.Writer
+	NoColor        bool
+	Login          string
+	DaemonAlive    bool
+	NextPoll       time.Duration
+	RateLimit      string
+	ThemeName      string
+	Selection      string
+	Density        string
+	DefaultTab     string
+	ColorOverrides map[string]string
+	InitialWidth   int
+	InitialHeight  int
+	Demo           bool
 }
 
 // Tab identifies a dashboard tab.
@@ -77,6 +83,19 @@ func (t Tab) String() string {
 	}
 }
 
+type rowKind int
+
+const (
+	rowItem rowKind = iota
+	rowHeader
+)
+
+type row struct {
+	kind   rowKind
+	header string
+	item   model.Item
+}
+
 type itemsLoadedMsg struct {
 	tab   Tab
 	items []model.Item
@@ -91,25 +110,28 @@ type tickMsg time.Time
 
 // Model is the root Bubble Tea model for the dashboard.
 type Model struct {
-	opts     Options
-	store    Store
-	icons    icons.Style
-	theme    Theme
-	keys     KeyMap
-	help     help.Model
-	showHelp bool
-	ready    bool
-	width    int
-	height   int
-	active   Tab
-	tabs     [tabCount]tabState
-	status   string
-	lastSync time.Time
-	synced   bool
-	quitting bool
-	err      error
+	opts       Options
+	store      Store
+	icons      icons.Style
+	theme      Theme
+	keys       KeyMap
+	help       help.Model
+	showHelp   bool
+	ready      bool
+	width      int
+	height     int
+	active     Tab
+	tabs       [tabCount]tabState
+	status     string
+	lastSync   time.Time
+	synced     bool
+	syncing    bool
+	quitting   bool
+	err        error
+	toast      string
+	toastUntil time.Time
+	newBadges  map[string]time.Time
 
-	// timing
 	start      time.Time
 	firstPaint time.Duration
 	painted    bool
@@ -117,13 +139,14 @@ type Model struct {
 
 type tabState struct {
 	items  []model.Item
+	rows   []row
 	count  int
-	cursor int
+	cursor int // index in rows
 	offset int
 	loaded bool
 }
 
-// New creates a TUI model. It does not touch the store; loading happens in Init.
+// New creates a TUI model.
 func New(opts Options) Model {
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -138,21 +161,24 @@ func New(opts Options) Model {
 	km := DefaultKeyMap()
 	h := help.New()
 	h.ShowAll = false
+	theme := NewTheme(opts.NoColor, opts.ThemeName, opts.Selection, opts.ColorOverrides)
 	if opts.NoColor {
 		h.Styles = help.Styles{}
 	}
 	m := Model{
-		opts:   opts,
-		store:  opts.Store,
-		icons:  style,
-		theme:  NewTheme(opts.NoColor),
-		keys:   km,
-		help:   h,
-		width:  opts.InitialWidth,
-		height: opts.InitialHeight,
-		start:  opts.Start,
-		status: "loading...",
+		opts:      opts,
+		store:     opts.Store,
+		icons:     style,
+		theme:     theme,
+		keys:      km,
+		help:      h,
+		width:     opts.InitialWidth,
+		height:    opts.InitialHeight,
+		start:     opts.Start,
+		status:    "loading...",
+		newBadges: map[string]time.Time{},
 	}
+	m.active = tabFromName(opts.DefaultTab)
 	if m.width > 0 && m.height > 0 {
 		m.ready = true
 		m.help.SetWidth(m.width)
@@ -160,8 +186,26 @@ func New(opts Options) Model {
 	return m
 }
 
+func tabFromName(name string) Tab {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "reviews":
+		return TabReviews
+	case "prs", "my_prs", "myprs":
+		return TabPRs
+	case "issues":
+		return TabIssues
+	case "discussions":
+		return TabDiscussions
+	case "done", "history":
+		return TabHistory
+	default:
+		return TabInbox
+	}
+}
+
 // Init loads the active tab from the store.
 func (m Model) Init() tea.Cmd {
+	m.syncing = true
 	return tea.Batch(m.loadTabCmd(m.active), m.loadCountsCmd())
 }
 
@@ -184,8 +228,7 @@ func (m Model) loadCountsCmd() tea.Cmd {
 	return func() tea.Msg {
 		var counts [tabCount]int
 		for i := Tab(0); i < tabCount; i++ {
-			f := filterForTab(i)
-			n, err := st.Count(context.Background(), f)
+			n, err := st.Count(context.Background(), filterForTab(i))
 			if err == nil {
 				counts[i] = n
 			}
@@ -215,6 +258,8 @@ func filterForTab(tab Tab) store.Filter {
 
 func (m Model) now() time.Time { return m.opts.Now() }
 
+func sanitizeLine(s string) string { return sanitize.Line(s) }
+
 // Update handles messages.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -230,38 +275,59 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleItemsLoaded(msg)
 	case countsLoadedMsg:
 		for i := range m.tabs {
-			if !m.tabs[i].loaded { // don't overwrite loaded tab's actual count
+			if !m.tabs[i].loaded {
 				m.tabs[i].count = msg.counts[i]
 			}
 		}
+		m = m.maybePickDefaultTab(msg.counts)
 		return m, nil
 	case tickMsg:
-		// used later for toasts/countdown; keep deterministic
 		return m, nil
 	}
 	return m, nil
+}
+
+func (m Model) maybePickDefaultTab(counts [tabCount]int) Model {
+	// If default tab is explicitly set (non-inbox) honor it. If default is inbox
+	// but inbox is empty, open first tab with attention/content.
+	if strings.ToLower(strings.TrimSpace(m.opts.DefaultTab)) != "" && strings.ToLower(strings.TrimSpace(m.opts.DefaultTab)) != "inbox" {
+		return m
+	}
+	// only auto-pick when we are still on inbox and inbox is empty
+	if m.active != TabInbox {
+		return m
+	}
+	if counts[TabInbox] > 0 {
+		return m
+	}
+	for _, t := range []Tab{TabReviews, TabPRs, TabIssues, TabDiscussions} {
+		if counts[t] > 0 {
+			m.active = t
+			return m
+		}
+	}
+	return m
 }
 
 func (m Model) handleItemsLoaded(msg itemsLoadedMsg) (tea.Model, tea.Cmd) {
 	if msg.err != nil {
 		m.err = msg.err
 		m.status = "error: " + sanitizeLine(msg.err.Error())
+		m.syncing = false
 		return m, nil
 	}
-	items := msg.items
 	ts := m.tabs[msg.tab]
-	ts.items = items
+	ts.items = msg.items
 	ts.loaded = true
-	ts.count = len(items)
-	if ts.cursor >= len(items) && len(items) > 0 {
-		ts.cursor = len(items) - 1
+	ts.count = len(msg.items)
+	ts.rows = buildRows(msg.tab, msg.items, m.now())
+	if ts.cursor >= len(ts.rows) {
+		ts.cursor = firstSelectableRow(ts.rows)
 	}
-	if len(items) == 0 {
-		ts.cursor = 0
-		ts.offset = 0
-	}
+	ts.cursor = nearestSelectableRow(ts.rows, ts.cursor)
 	m.tabs[msg.tab] = ts
 	m.synced = true
+	m.syncing = false
 	m.lastSync = m.now()
 	m.status = ""
 	m.ready = true
@@ -305,13 +371,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.moveCursor(-1)
 		return m, nil
 	case key.Matches(msg, m.keys.Top):
-		m.setCursor(0)
+		m.setCursor(firstSelectableRow(m.tabs[m.active].rows))
 		return m, nil
 	case key.Matches(msg, m.keys.Bottom):
-		ts := m.tabs[m.active]
-		if len(ts.items) > 0 {
-			m.setCursor(len(ts.items) - 1)
-		}
+		m.setCursor(lastSelectableRow(m.tabs[m.active].rows))
 		return m, nil
 	case key.Matches(msg, m.keys.HalfDown):
 		m.moveCursor(m.pageSize() / 2)
@@ -335,136 +398,131 @@ func (m Model) maybeLoadActive() tea.Cmd {
 	return m.loadTabCmd(m.active)
 }
 
-func (m *Model) pageSize() int {
-	h := m.height - 4 // top bar + tabs + status/help
-	if h < 1 {
-		h = 1
+func (m *Model) pageSize() int { return m.visibleRows() }
+
+func (m *Model) visibleRows() int {
+	w := m.width
+	h := m.height
+	if w <= 0 {
+		w = 100
 	}
-	return h
+	if h <= 0 {
+		h = 30
+	}
+	// approximate body height: header(1)+tabs(1)+footer(1) + panel borders(2)
+	bodyH := h - 5
+	if w >= 80 && w < 120 {
+		bodyH -= 4 // detail strip
+	}
+	innerH := bodyH - 2
+	if innerH < 1 {
+		innerH = 1
+	}
+	rh := 1
+	if m.isComfortable(w-4, innerH) {
+		rh = 2
+	}
+	v := innerH / rh
+	if v < 1 {
+		v = 1
+	}
+	return v
 }
 
 func (m *Model) moveCursor(delta int) {
 	ts := m.tabs[m.active]
-	if len(ts.items) == 0 {
+	if len(ts.rows) == 0 {
 		return
 	}
-	n := ts.cursor + delta
-	if n < 0 {
-		n = 0
+	idx := ts.cursor
+	steps := delta
+	if steps < 0 {
+		steps = -steps
 	}
-	if n >= len(ts.items) {
-		n = len(ts.items) - 1
+	if steps == 0 {
+		steps = 1
 	}
-	ts.cursor = n
+	dir := deltaSign(delta)
+	moved := 0
+	for i := idx + dir; i >= 0 && i < len(ts.rows); i += dir {
+		if ts.rows[i].kind == rowItem {
+			idx = i
+			moved++
+			if moved >= steps {
+				break
+			}
+		}
+	}
+	ts.cursor = idx
+	ts = ensureCursorVisible(ts, m.visibleRows())
 	m.tabs[m.active] = ts
-	m.ensureVisible()
+}
+
+func deltaSign(n int) int {
+	if n < 0 {
+		return -1
+	}
+	if n > 0 {
+		return 1
+	}
+	return 0
 }
 
 func (m *Model) setCursor(n int) {
 	ts := m.tabs[m.active]
-	if len(ts.items) == 0 {
-		ts.cursor = 0
-		m.tabs[m.active] = ts
-		return
-	}
-	if n < 0 {
-		n = 0
-	}
-	if n >= len(ts.items) {
-		n = len(ts.items) - 1
-	}
-	ts.cursor = n
+	ts.cursor = nearestSelectableRow(ts.rows, n)
+	ts = ensureCursorVisible(ts, m.visibleRows())
 	m.tabs[m.active] = ts
-	m.ensureVisible()
 }
 
-func (m *Model) ensureVisible() {
-	ts := m.tabs[m.active]
-	h := m.pageSize()
-	if h <= 0 {
-		h = 1
+func firstSelectableRow(rows []row) int {
+	for i, r := range rows {
+		if r.kind == rowItem {
+			return i
+		}
 	}
-	if ts.cursor < ts.offset {
-		ts.offset = ts.cursor
+	return 0
+}
+
+func lastSelectableRow(rows []row) int {
+	for i := len(rows) - 1; i >= 0; i-- {
+		if rows[i].kind == rowItem {
+			return i
+		}
 	}
-	if ts.cursor >= ts.offset+h {
-		ts.offset = ts.cursor - h + 1
+	return 0
+}
+
+func nearestSelectableRow(rows []row, idx int) int {
+	if len(rows) == 0 {
+		return 0
 	}
-	if ts.offset < 0 {
-		ts.offset = 0
+	if idx < 0 {
+		idx = 0
 	}
-	m.tabs[m.active] = ts
+	if idx >= len(rows) {
+		idx = len(rows) - 1
+	}
+	if rows[idx].kind == rowItem {
+		return idx
+	}
+	for d := 1; idx-d >= 0 || idx+d < len(rows); d++ {
+		if idx+d < len(rows) && rows[idx+d].kind == rowItem {
+			return idx + d
+		}
+		if idx-d >= 0 && rows[idx-d].kind == rowItem {
+			return idx - d
+		}
+	}
+	return idx
 }
 
 // FirstPaint reports the time from start to the first frame containing store data.
-// It is zero if not yet painted.
 func (m Model) FirstPaint() time.Duration { return m.firstPaint }
-
-func sanitizeLine(s string) string { return sanitize.Line(s) }
 
 // View renders the TUI.
 func (m Model) View() tea.View {
 	v := tea.NewView(m.viewContent())
 	v.AltScreen = true
 	return v
-}
-
-func (m Model) viewContent() string {
-	if m.quitting {
-		return ""
-	}
-	w := m.width
-	h := m.height
-	if w <= 0 {
-		w = 80
-	}
-	if h <= 0 {
-		h = 24
-	}
-	m.help.SetWidth(w)
-
-	top := m.renderTopBar(w)
-	tabs := m.renderTabs(w)
-	bodyH := h - 3 // top + tabs + bottom
-	if bodyH < 1 {
-		bodyH = 1
-	}
-	body := m.renderBody(w, bodyH)
-	bottom := m.renderBottomBar(w)
-
-	return strings.Join([]string{top, tabs, body, bottom}, "\n")
-}
-
-func (m Model) renderTopBar(w int) string {
-	left := "gitts"
-	if m.opts.Login != "" {
-		left += " · @" + sanitizeLine(m.opts.Login)
-	}
-	right := m.statusRight()
-	gap := w - lipglossWidth(left) - lipglossWidth(right)
-	if gap < 1 {
-		gap = 1
-	}
-	line := left + strings.Repeat(" ", gap) + right
-	return m.theme.TopBar.Width(w).MaxWidth(w).Render(truncateDisplay(line, w))
-}
-
-func (m Model) statusRight() string {
-	if m.err != nil {
-		return "error"
-	}
-	if !m.synced {
-		return "loading..."
-	}
-	ago := m.now().Sub(m.lastSync)
-	if ago < 0 {
-		ago = 0
-	}
-	s := fmt.Sprintf("synced %ds ago", int(ago.Seconds()))
-	if !m.opts.DaemonAlive {
-		s += " · daemon not running"
-	} else {
-		s += " · daemon running"
-	}
-	return s
 }

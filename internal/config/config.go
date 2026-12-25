@@ -112,8 +112,12 @@ type RuleAction struct {
 
 // TUIConfig controls the dashboard.
 type TUIConfig struct {
-	Preview    string `toml:"preview"`     // right | bottom | off
-	DefaultTab string `toml:"default_tab"` // inbox | reviews | prs | issues | discussions | done
+	Preview    string            `toml:"preview"`     // right | bottom | off
+	DefaultTab string            `toml:"default_tab"` // inbox | reviews | prs | issues | discussions | done
+	Density    string            `toml:"density"`     // comfortable | compact
+	Selection  string            `toml:"selection"`   // bar | reverse | bg
+	Theme      string            `toml:"theme"`       // ansi | catppuccin-mocha | tokyo-night | gruvbox-dark | nord
+	Colors     map[string]string `toml:"colors"`      // per-role overrides (hex or ansi index)
 }
 
 // Defaults returns the built-in configuration (section 9 of the brief).
@@ -141,7 +145,7 @@ func Defaults() *Config {
 			MuteReasons: []string{},
 			MuteAuthors: []string{"dependabot[bot]"},
 		},
-		TUI: TUIConfig{Preview: "right", DefaultTab: "inbox"},
+		TUI: TUIConfig{Preview: "right", DefaultTab: "inbox", Density: "comfortable", Selection: "bar", Theme: "ansi"},
 	}
 }
 
